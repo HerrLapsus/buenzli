@@ -16,9 +16,11 @@ const MAX_ANCESTOR_SEARCH_DEPTH: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendLaunchSpec {
-    /// Portable `gleam export erlang-shipment` directory invoked directly via `erl` (zero shell).
+    /// Portable `gleam export erlang-shipment` directory invoked via a bundled self-contained
+    /// `erlang-runtime/` (zero host Erlang required) or system `erl` fallback (zero shell).
     ErlangShipment {
         shipment_dir: PathBuf,
+        erlang_runtime_dir: Option<PathBuf>,
         repo_dir: PathBuf,
         port: u16,
     },
@@ -33,7 +35,14 @@ pub enum BackendLaunchSpec {
 impl BackendLaunchSpec {
     pub fn mode_label(&self) -> &'static str {
         match self {
-            Self::ErlangShipment { .. } => "erlang_shipment",
+            Self::ErlangShipment {
+                erlang_runtime_dir: Some(_),
+                ..
+            } => "bundled_erlang_shipment",
+            Self::ErlangShipment {
+                erlang_runtime_dir: None,
+                ..
+            } => "erlang_shipment",
             Self::GleamDev { .. } => "gleam_dev",
         }
     }
@@ -56,11 +65,15 @@ impl BackendLaunchSpec {
         let mut cmd = match self {
             Self::ErlangShipment {
                 shipment_dir,
+                erlang_runtime_dir,
                 repo_dir,
                 port,
             } => {
                 let ebin_dirs = collect_shipment_ebin_dirs(shipment_dir)?;
-                let mut c = Command::new("erl");
+                let mut c = match erlang_runtime_dir {
+                    Some(runtime_dir) => build_bundled_erl_command(runtime_dir)?,
+                    None => Command::new("erl"),
+                };
                 c.arg("-pa");
                 for dir in ebin_dirs {
                     c.arg(dir);
@@ -496,6 +509,63 @@ pub fn collect_shipment_ebin_dirs(shipment_dir: &Path) -> Result<Vec<PathBuf>, S
     Ok(ebins)
 }
 
+pub fn find_erts_dir(runtime_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(runtime_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("erts-"))
+                    .unwrap_or(false)
+                && bundled_erl_executable(p).is_file()
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop()
+}
+
+fn bundled_erl_executable(erts_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        erts_dir.join("bin").join("erl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        erts_dir.join("bin").join("erlexec")
+    }
+}
+
+fn build_bundled_erl_command(runtime_dir: &Path) -> Result<Command, String> {
+    let erts_dir = find_erts_dir(runtime_dir).ok_or_else(|| {
+        format!(
+            "Bundled Erlang runtime under {} is missing erts-*/bin executable",
+            runtime_dir.display()
+        )
+    })?;
+    let exe = bundled_erl_executable(&erts_dir);
+    let mut cmd = Command::new(&exe);
+    #[cfg(not(windows))]
+    {
+        cmd.env("ROOTDIR", runtime_dir)
+            .env("BINDIR", erts_dir.join("bin"))
+            .env("EMU", "beam")
+            .env("PROGNAME", "erl");
+    }
+    Ok(cmd)
+}
+
+fn find_bundled_erlang_runtime(parent_dir: &Path) -> Option<PathBuf> {
+    let runtime = parent_dir.join("erlang-runtime");
+    if find_erts_dir(&runtime).is_some() {
+        Some(runtime)
+    } else {
+        None
+    }
+}
+
 fn is_buenzli_gleam_toml(path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
@@ -526,12 +596,14 @@ pub fn discover_launch_spec(
     ];
     for shipment in shipment_candidates {
         if shipment.join("buenzli").join("ebin").is_dir() {
+            let erlang_runtime_dir = shipment.parent().and_then(find_bundled_erlang_runtime);
             let repo_dir = repo_override
                 .map(Path::to_path_buf)
                 .or_else(|| cwd.map(Path::to_path_buf))
                 .unwrap_or_else(|| PathBuf::from("."));
             return Some(BackendLaunchSpec::ErlangShipment {
                 shipment_dir: shipment,
+                erlang_runtime_dir,
                 repo_dir,
                 port,
             });
@@ -677,6 +749,7 @@ mod tests {
             spec,
             BackendLaunchSpec::ErlangShipment {
                 shipment_dir: exe_dir.join("backend-shipment"),
+                erlang_runtime_dir: None,
                 repo_dir: override_repo.clone(),
                 port: 4800,
             }
@@ -691,6 +764,21 @@ mod tests {
         assert!(args.contains(&"-noshell".to_string()));
         assert!(args.contains(&"serve".to_string()));
         assert!(args.contains(&"4800".to_string()));
+
+        // 1b. Bundled self-contained erlang-runtime alongside backend-shipment
+        let runtime_dir = exe_dir.join("erlang-runtime");
+        let erts_dir = runtime_dir.join("erts-15.2");
+        let erts_bin = erts_dir.join("bin");
+        std::fs::create_dir_all(&erts_bin).unwrap();
+        std::fs::write(bundled_erl_executable(&erts_dir), b"").unwrap();
+        let bundled_spec =
+            discover_launch_spec(Some(&exe_dir), Some(&repo), Some(&override_repo), 4800).unwrap();
+        assert_eq!(bundled_spec.mode_label(), "bundled_erlang_shipment");
+        let bundled_cmd = bundled_spec.build_command().unwrap();
+        assert_eq!(
+            bundled_cmd.get_program(),
+            bundled_erl_executable(&erts_dir).as_os_str()
+        );
 
         // 2. macOS ../Resources/backend-shipment candidate
         let mac_exe = base.join("App.app").join("Contents").join("MacOS");

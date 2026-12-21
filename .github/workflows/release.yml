@@ -91,7 +91,7 @@ jobs:
           path: dist/buenzli-tui-*
 
   desktop:
-    name: Desktop + Backend Bundle (${{ matrix.label }})
+    name: Self-Contained Desktop Bundle (${{ matrix.label }})
     needs: backend-shipment
     strategy:
       fail-fast: false
@@ -117,6 +117,10 @@ jobs:
             librsvg2-dev \
             libwebkit2gtk-4.1-dev \
             patchelf
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
 
       - uses: actions/setup-node@v4
         with:
@@ -146,29 +150,126 @@ jobs:
           name: backend-shipment
           path: shipment-archive
 
-      - name: Package Desktop + Backend Shipment (Unix)
+      - name: Stage & verify self-contained Desktop + Erlang runtime (Unix)
         if: runner.os != 'Windows'
         env:
           LABEL: ${{ matrix.label }}
         run: |
-          mkdir -p stage dist
+          set -euo pipefail
+          OTP_ROOT=$(erl -noshell -eval 'io:format("~s", [code:root_dir()]), halt().')
+          ERTS_VSN=$(erl -noshell -eval 'io:format("~s", [erlang:system_info(version)]), halt().')
+
+          rm -rf stage
+          mkdir -p stage/erlang-runtime/bin stage/erlang-runtime/lib stage/erlang-runtime/releases dist
           cp apps/desktop/src-tauri/target/release/buenzli-desktop stage/buenzli-desktop
           tar -xzf shipment-archive/buenzli-backend-erlang-shipment.tar.gz -C stage
           mv stage/erlang-shipment stage/backend-shipment
+
+          cp -a "$OTP_ROOT/erts-$ERTS_VSN" stage/erlang-runtime/
+          cp -a "$OTP_ROOT/bin/"*.boot stage/erlang-runtime/bin/
+          cp -a "$OTP_ROOT/releases/"* stage/erlang-runtime/releases/
+          for app in kernel stdlib compiler crypto asn1 public_key ssl inets sasl runtime_tools; do
+            for d in "$OTP_ROOT/lib/${app}-"*; do
+              if [ -d "$d" ]; then cp -a "$d" stage/erlang-runtime/lib/; fi
+            done
+          done
+          rm -rf stage/erlang-runtime/lib/*/src stage/erlang-runtime/lib/*/include \
+                 stage/erlang-runtime/lib/*/doc stage/erlang-runtime/lib/*/examples \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/src" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/include" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/doc"
+
+          # Verify bundled runtime boots with completely empty PATH (zero host Erlang dependency)
+          STAGE_ABS=$(cd stage && pwd)
+          OUT=$(env -i \
+            ROOTDIR="$STAGE_ABS/erlang-runtime" \
+            BINDIR="$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin" \
+            EMU=beam \
+            PROGNAME=erl \
+            "$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin/erlexec" \
+            -pa "$STAGE_ABS"/backend-shipment/*/ebin \
+            -eval 'buenzli@@main:run(buenzli)' \
+            -noshell \
+            -extra version)
+          echo "Zero-PATH smoke output: $OUT"
+          echo "$OUT" | grep -q "buenzli"
+
+          CRYPTO_OUT=$(env -i \
+            ROOTDIR="$STAGE_ABS/erlang-runtime" \
+            BINDIR="$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin" \
+            EMU=beam \
+            PROGNAME=erl \
+            "$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin/erlexec" \
+            -noshell \
+            -eval '16 = byte_size(crypto:strong_rand_bytes(16)), {ok, _} = application:ensure_all_started(ssl), io:format("crypto_ssl_ok"), halt().')
+          echo "Crypto/SSL smoke output: $CRYPTO_OUT"
+          echo "$CRYPTO_OUT" | grep -q "crypto_ssl_ok"
+
           tar -czf "dist/buenzli-desktop-${LABEL}.tar.gz" -C stage .
 
-      - name: Package Desktop + Backend Shipment (Windows)
+      - name: Stage & verify self-contained Desktop + Erlang runtime (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           LABEL: ${{ matrix.label }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+
+          $otpRoot = (erl -noshell -eval 'io:format("~s", [code:root_dir()]), halt().').Trim()
+          $ertsVsn = (erl -noshell -eval 'io:format("~s", [erlang:system_info(version)]), halt().').Trim()
+          Write-Output "Bundling Windows OTP from $otpRoot (erts-$ertsVsn)"
+
+          if (Test-Path stage) { Remove-Item -Recurse -Force stage }
+          New-Item -ItemType Directory -Force -Path stage\erlang-runtime\bin, stage\erlang-runtime\lib, stage\erlang-runtime\releases, dist | Out-Null
           Copy-Item "apps/desktop/src-tauri/target/release/buenzli-desktop.exe" "stage/buenzli-desktop.exe"
           tar -xzf "shipment-archive/buenzli-backend-erlang-shipment.tar.gz" -C stage
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item "stage/erlang-shipment" "stage/backend-shipment"
+
+          Copy-Item -Recurse (Join-Path $otpRoot "erts-$ertsVsn") "stage/erlang-runtime/"
+          Copy-Item (Join-Path $otpRoot "bin/*.boot") "stage/erlang-runtime/bin/"
+          $binDlls = Get-ChildItem (Join-Path $otpRoot "bin") -Filter "*.dll" -ErrorAction SilentlyContinue
+          if ($binDlls) {
+            Copy-Item $binDlls.FullName "stage/erlang-runtime/bin/"
+            Copy-Item $binDlls.FullName "stage/erlang-runtime/erts-$ertsVsn/bin/"
+          }
+          Copy-Item -Recurse (Join-Path $otpRoot "releases/*") "stage/erlang-runtime/releases/"
+
+          $apps = @('kernel','stdlib','compiler','crypto','asn1','public_key','ssl','inets','sasl','runtime_tools')
+          foreach ($app in $apps) {
+            $dirs = Get-ChildItem (Join-Path $otpRoot "lib") -Directory -Filter "$app-*"
+            foreach ($d in $dirs) {
+              Copy-Item -Recurse $d.FullName "stage/erlang-runtime/lib/"
+            }
+          }
+          foreach ($prune in @('src','include','doc','examples')) {
+            Get-ChildItem "stage/erlang-runtime/lib" -Directory | ForEach-Object {
+              $p = Join-Path $_.FullName $prune
+              if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+            }
+            $ep = Join-Path "stage/erlang-runtime/erts-$ertsVsn" $prune
+            if (Test-Path $ep) { Remove-Item -Recurse -Force $ep }
+          }
+
+          # Verify bundled Windows runtime boots with system Erlang stripped from PATH
+          $savedPath = $env:PATH
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          try {
+            $stageAbs = (Resolve-Path stage).Path
+            $erlExe = Join-Path $stageAbs "erlang-runtime\erts-$ertsVsn\bin\erl.exe"
+            $ebins = Get-ChildItem (Join-Path $stageAbs "backend-shipment") -Directory | ForEach-Object { Join-Path $_.FullName "ebin" }
+            $out = & $erlExe -pa @ebins -eval 'buenzli@@main:run(buenzli)' -noshell -extra version
+            Write-Output "Zero-PATH Windows smoke output: $out"
+            if ("$out" -notmatch 'buenzli') { throw "Unexpected smoke output: $out" }
+
+            $cryptoOut = & $erlExe -noshell -eval '16 = byte_size(crypto:strong_rand_bytes(16)), {ok, _} = application:ensure_all_started(ssl), io:format("crypto_ssl_ok"), halt().'
+            Write-Output "Windows Crypto/SSL smoke output: $cryptoOut"
+            if ("$cryptoOut" -notmatch 'crypto_ssl_ok') { throw "Crypto/SSL check failed: $cryptoOut" }
+          } finally {
+            $env:PATH = $savedPath
+          }
+
           Compress-Archive -Path "stage/*" -DestinationPath "dist/buenzli-desktop-$env:LABEL.zip" -Force
 
       - uses: actions/upload-artifact@v4

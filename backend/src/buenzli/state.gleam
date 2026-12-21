@@ -158,6 +158,8 @@ pub opaque type Message {
     reply: Subject(Result(Int, SubscribeError)),
   )
   Unsubscribe(review_id: String, sub_id: Int)
+  GetRepoDir(reply: Subject(Option(String)))
+  SetRepoDir(path: String, reply: Subject(Nil))
   MonitoredDown(process.Down)
 }
 
@@ -169,6 +171,7 @@ type ActorState {
   ActorState(
     next_review_id: Int,
     next_sub_id: Int,
+    repo_dir: Option(String),
     reviews: Dict(String, ReviewRecord),
     review_order: List(String),
     subscribers: Dict(String, List(Subscriber)),
@@ -195,6 +198,7 @@ pub fn start() -> Result(Store, actor.StartError) {
     ActorState(
       next_review_id: 1,
       next_sub_id: 1,
+      repo_dir: None,
       reviews: dict.new(),
       review_order: [],
       subscribers: dict.new(),
@@ -319,6 +323,17 @@ pub fn subscribe(
 
 pub fn unsubscribe(store: Store, review_id: String, sub_id: Int) -> Nil {
   actor.send(store, Unsubscribe(review_id, sub_id))
+}
+
+pub fn get_repo_dir(store: Store, fallback: String) -> String {
+  case actor.call(store, call_timeout_ms, GetRepoDir) {
+    Some(path) -> path
+    None -> fallback
+  }
+}
+
+pub fn set_repo_dir(store: Store, path: String) -> Nil {
+  actor.call(store, call_timeout_ms, fn(reply) { SetRepoDir(path, reply) })
 }
 
 pub fn settled_ids(record: ReviewRecord) -> List(String) {
@@ -504,6 +519,16 @@ fn handle_message(
           actor.continue(next_state)
         }
       }
+    }
+
+    GetRepoDir(reply) -> {
+      actor.send(reply, state.repo_dir)
+      actor.continue(state)
+    }
+
+    SetRepoDir(path, reply) -> {
+      actor.send(reply, Nil)
+      actor.continue(ActorState(..state, repo_dir: Some(path)))
     }
 
     AttachWorker(id, pid) ->

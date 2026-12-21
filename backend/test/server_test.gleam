@@ -78,6 +78,15 @@ fn test_server_config() -> ServerConfig {
     repo_dir: "/tmp/buenzli-test-repo",
     port: 4800,
     version: "0.1.0",
+    repo_validator: fn(raw) {
+      let clean = string.trim(raw)
+      case
+        clean == "" || string.contains(clean, "\u{0000}") || clean == "/missing"
+      {
+        True -> Error("Invalid repository directory")
+        False -> Ok(clean)
+      }
+    },
     diff_loader: fn(_dir, _base, _committed) { Ok(sample_diff) },
     pr_loader: fn(_dir, _pr) {
       Ok(PrContext(
@@ -114,8 +123,10 @@ fn test_server_config() -> ServerConfig {
     config_loader: fn(_dir) { Ok(config.default()) },
     context_loader: fn(_dir) { [] },
     catalog_loader: stub_catalog,
-    executor: fn(_spec, _facet, _prompt, _timeout_ms) { Ok(sample_facet_json) },
-    chat_executor: fn(_spec, prompt_text) {
+    executor: fn(_dir, _spec, _facet, _prompt, _timeout_ms) {
+      Ok(sample_facet_json)
+    },
+    chat_executor: fn(_dir, _spec, prompt_text) {
       case string.contains(prompt_text, "Debug token binding") {
         True -> Ok("Use constant-time comparison and avoid storing raw tokens.")
         False -> Error("Missing finding context in chat prompt")
@@ -125,7 +136,7 @@ fn test_server_config() -> ServerConfig {
 }
 
 fn failing_chat_config() -> ServerConfig {
-  ServerConfig(..test_server_config(), chat_executor: fn(_spec, _prompt) {
+  ServerConfig(..test_server_config(), chat_executor: fn(_dir, _spec, _prompt) {
     Error("API 503 unavailable")
   })
 }
@@ -304,6 +315,65 @@ pub fn config_endpoint_and_repo_label_windows_test() {
   // Trailing slash / backslash handling for Windows & POSIX paths
   server.repo_label("/home/dev/buenzli/") |> should.equal("buenzli")
   server.repo_label("C:\\Users\\dev\\buenzli\\") |> should.equal("buenzli")
+
+  // Switch active repository dynamically via POST /api/repo
+  let switch_resp =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: ["api", "repo"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"path\":\"C:\\\\work\\\\other-project\"}",
+      ),
+    )
+  switch_resp.status |> should.equal(200)
+  string.contains(switch_resp.body, "\"repo\":\"other-project\"")
+  |> should.be_true
+
+  let health_after =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Get,
+        segments: ["api", "health"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "",
+      ),
+    )
+  health_after.status |> should.equal(200)
+  string.contains(health_after.body, "\"repo\":\"other-project\"")
+  |> should.be_true
+
+  // Reject empty or missing repo paths
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "repo"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"path\":\"/missing\"}",
+    ),
+  ).status
+  |> should.equal(400)
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "repo"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"path\":\"   \"}",
+    ),
+  ).status
+  |> should.equal(400)
 }
 
 pub fn review_lifecycle_percent_encoded_finding_id_and_chat_test() {

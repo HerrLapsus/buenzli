@@ -25,6 +25,10 @@ Built from the ground up to run across **Windows, macOS, and Linux** and stay la
 
 ## Quick Start
 
+### 0. Standalone Desktop Release (Zero Toolchains Needed)
+
+Download the archive for your OS from [GitHub Releases](https://github.com/HerrLapsus/buenzli/releases) (`buenzli-desktop-windows-x86_64.zip`, `buenzli-desktop-macos-aarch64.tar.gz`, or `buenzli-desktop-linux-x86_64.tar.gz`), extract it, and run `buenzli-desktop(.exe)`. It bundles both the compiled Gleam backend (`backend-shipment/`) and a minimal relocatable Erlang runtime (`erlang-runtime/`), boots the local loopback server automatically, lets you switch target repositories from the topbar, and cleans up on exit — **no Erlang, Gleam, Node, or Rust required**.
+
 ### 1. CLI Review (Zero Server Needed)
 
 ```bash
@@ -160,7 +164,7 @@ make review-dry-run  # Dogfood dry-run review against main
 ## CI & Releases
 
 - **CI (`.github/workflows/ci.yml`):** Runs 11 jobs on every push/PR across **Linux, Windows, and macOS** — Gleam format/tests/dogfood dry-run, SolidJS typecheck/tests/build, Tauri & Rust TUI fmt/clippy/tests, `cargo-deny` (Desktop + TUI), and Dev Container image build.
-- **Releases (`.github/workflows/release.yml`):** Triggered on `v*` tags or manual dispatch — exports the portable Gleam `erlang-shipment`, builds 3-OS `buenzli-tui` release binaries and 3-OS `buenzli-desktop` + bundled `backend-shipment` packages, and publishes SHA-256 checksums to GitHub Releases.
+- **Releases (`.github/workflows/release.yml`):** Triggered on `v*` tags or manual dispatch — exports the portable Gleam `erlang-shipment`, builds 3-OS `buenzli-tui` release binaries and self-contained 3-OS `buenzli-desktop` packages (bundling `backend-shipment/` + minimal native `erlang-runtime/`, verified with zero-PATH boot & `crypto`/`ssl` smoke tests), and publishes SHA-256 checksums to GitHub Releases.
 
 ## License
 

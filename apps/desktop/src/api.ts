@@ -95,6 +95,15 @@ export function fetchConfig(): Promise<ConfigResponse> {
   return requestJson<ConfigResponse>("/api/config");
 }
 
+export function switchRepo(
+  path: string,
+): Promise<{ repo: string; repo_dir: string }> {
+  return requestJson<{ repo: string; repo_dir: string }>("/api/repo", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
 export async function listReviews(): Promise<ReviewSummary[]> {
   const data = await requestJson<{ reviews: ReviewSummary[] }>("/api/reviews");
   return data.reviews;

@@ -23,11 +23,11 @@
 | `backend/src/buenzli/render.gleam` | Gleam | Pure Markdown renderer (verdict, provenance, dynamic code fences, inline referenced code hunks, hint answers, takeaways, failures) + dry-run summary | **Complete** |
 | `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review`, `serve`, `post-merge`, and `comment` flag parser & pipelines (`--pr`, `--dry-run`, `--json`, `--require-ready`, `--require-pass`, `--confirm`, `--settle`, `--hint`, `--port`) | **Complete** |
 | `backend/src/buenzli/state.gleam` | Gleam | Bounded OTP review state & monitored SSE pub-sub actor (findings, status updates, per-finding chat history, concurrent review & subscriber caps) | **Complete** |
-| `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, fail-closed `Host` & `Origin`/CORS guards, bounded body streaming, PR review/publish & `/api/post-merge/:target`) | **Complete** |
-| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop workbench (`api.ts`, `helpers.ts`, `App.tsx`, `ReviewLauncher`, `DiffSnippet`, `FindingChat`: PR review, basic post-merge check, filters, cross-model comparison, inline hunks, chat, SSE) | **Complete** |
-| `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & managed loopback backend lifecycle (`BackendManager`: auto-discovers bundled `backend-shipment` or dev `backend/gleam.toml`, clean exit teardown, strict CSP) | **Complete** |
+| `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, fail-closed `Host` & `Origin`/CORS guards, bounded body streaming, dynamic `POST /api/repo` switcher, PR review/publish & `/api/post-merge/:target`) | **Complete** |
+| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop workbench (`api.ts`, `helpers.ts`, `App.tsx`, `ReviewLauncher`, `DiffSnippet`, `FindingChat`: topbar repo switcher, PR review, basic post-merge check, filters, cross-model comparison, inline hunks, chat, SSE) | **Complete** |
+| `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & managed loopback backend lifecycle (`BackendManager`: auto-discovers self-contained bundled `erlang-runtime` + `backend-shipment` or dev `backend/gleam.toml`, clean process-tree teardown, strict CSP) | **Complete** |
 | `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client (`models.rs`, `api.rs`, `app.rs`, `ui.rs`, `main.rs`: PR review, scrollable post-merge modal, SSE live updates, filters, inline hunks, model comparison, chat, launcher, terminal sanitizer, OSC 52 copy) | **Complete** |
-| `.github/workflows/release.yml` | GitHub Actions | 3-OS release pipeline exporting portable Gleam `erlang-shipment`, `buenzli-tui` binaries, `buenzli-desktop` + bundled `backend-shipment` packages, and `SHA256SUMS.txt` | **Complete** |
+| `.github/workflows/release.yml` | GitHub Actions | 3-OS release pipeline exporting portable Gleam `erlang-shipment`, `buenzli-tui` binaries, self-contained `buenzli-desktop` + `backend-shipment` + native `erlang-runtime` packages (with zero-PATH smoke tests), and `SHA256SUMS.txt` | **Complete** |
 
 ---
 
