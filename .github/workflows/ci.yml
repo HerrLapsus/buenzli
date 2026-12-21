@@ -102,6 +102,19 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: cargo test
 
+  cargo-deny:
+    name: Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: apps/desktop/src-tauri/Cargo.toml
+          arguments: --all-features --config apps/desktop/src-tauri/deny.toml
+          command: check
+
   docker:
     name: Dev Container Image
     runs-on: ubuntu-latest

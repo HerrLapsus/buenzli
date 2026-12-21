@@ -14,8 +14,8 @@ services:
       - cargo-git:/usr/local/cargo/git
       - buenzli-target:/workspace/apps/desktop/src-tauri/target
     ports:
-      - "1420:1420"
-      - "4800:4800"
+      - "127.0.0.1:${BUENZLI_UI_PORT:-1420}:1420"
+      - "127.0.0.1:${BUENZLI_BACKEND_PORT:-4800}:4800"
     init: true
     stdin_open: true
     tty: true
