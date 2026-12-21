@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,11 +10,18 @@ use tauri::Manager;
 
 pub const DEFAULT_BACKEND_PORT: u16 = 4800;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_HEALTH_RESPONSE_BYTES: usize = 1024;
+const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 const SHIPMENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEV_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_ANCESTOR_SEARCH_DEPTH: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthProbe {
+    Healthy,
+    OccupiedByOther,
+    Unreachable,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendLaunchSpec {
@@ -156,6 +163,7 @@ struct BackendState {
 }
 
 struct BackendInner {
+    configured_port: u16,
     port_pinned: bool,
     auto_start: bool,
     repo_override: Option<PathBuf>,
@@ -190,12 +198,7 @@ impl Drop for StartingResetGuard<'_> {
 impl BackendManager {
     pub fn from_env() -> Self {
         let raw_port = std::env::var("BUENZLI_BACKEND_PORT").ok();
-        let port_pinned = raw_port
-            .as_deref()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|&p| p >= 1)
-            .is_some();
-        let port = parse_port(raw_port.as_deref());
+        let (port, port_pinned) = parse_port_config(raw_port.as_deref());
         let auto_start = parse_bool_flag(std::env::var("BUENZLI_AUTO_START").ok().as_deref(), true);
         let repo_override = std::env::var("BUENZLI_REPO_DIR")
             .ok()
@@ -217,6 +220,7 @@ impl BackendManager {
     ) -> Self {
         Self {
             inner: Arc::new(BackendInner {
+                configured_port: port,
                 port_pinned,
                 auto_start,
                 repo_override,
@@ -246,19 +250,19 @@ impl BackendManager {
     }
 
     pub fn status(&self) -> BackendStatus {
-        let port = self.current_port();
-        let reachable = is_buenzli_backend_healthy(port, PROBE_TIMEOUT);
-        self.status_with_reachable(reachable)
+        let probed_port = self.current_port();
+        let reachable = probe_backend_health(probed_port, PROBE_TIMEOUT) == HealthProbe::Healthy;
+        self.status_with_reachable(probed_port, reachable)
     }
 
-    fn status_with_reachable(&self, reachable: bool) -> BackendStatus {
+    fn status_with_reachable(&self, probed_port: u16, reachable: bool) -> BackendStatus {
         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let managed_running = poll_managed_child(&mut guard);
+        let managed_running = poll_managed_child(&mut guard, self.inner.configured_port);
         let port = guard.port;
         BackendStatus {
             api_url: api_url_for_port(port),
             port,
-            reachable,
+            reachable: reachable && port == probed_port,
             managed_running,
             starting: guard.starting,
             auto_start: self.inner.auto_start,
@@ -287,17 +291,9 @@ impl BackendManager {
         exe_dir: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<BackendStatus, String> {
-        let initial_port = self.current_port();
-        if is_buenzli_backend_healthy(initial_port, PROBE_TIMEOUT) {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.last_error = None;
-            drop(guard);
-            return Ok(self.status_with_reachable(true));
-        }
-
         let (already_in_progress, epoch, preferred_port) = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let running = poll_managed_child(&mut guard);
+            let running = poll_managed_child(&mut guard, self.inner.configured_port);
             let epoch = guard.stop_epoch;
             let port = guard.port;
             if running || guard.starting {
@@ -310,8 +306,8 @@ impl BackendManager {
         };
 
         if already_in_progress {
-            self.wait_until_ready(DEV_STARTUP_TIMEOUT, epoch)?;
-            return Ok(self.status_with_reachable(true));
+            let ready_port = self.wait_until_ready(DEV_STARTUP_TIMEOUT, epoch)?;
+            return Ok(self.status_with_reachable(ready_port, true));
         }
 
         let mut reset_guard = StartingResetGuard {
@@ -319,16 +315,25 @@ impl BackendManager {
             active: true,
         };
 
-        let launch_port =
-            pick_available_port(preferred_port, self.inner.port_pinned).inspect_err(|err| {
-                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.last_error = Some(err.clone());
-            })?;
-
-        if launch_port != preferred_port {
+        let probe = probe_backend_health(preferred_port, PROBE_TIMEOUT);
+        if probe == HealthProbe::Healthy {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.port = launch_port;
+            guard.starting = false;
+            guard.last_error = None;
+            reset_guard.disarm();
+            drop(guard);
+            return Ok(self.status_with_reachable(preferred_port, true));
         }
+
+        let launch_port = pick_available_port(
+            preferred_port,
+            self.inner.port_pinned,
+            probe == HealthProbe::OccupiedByOther,
+        )
+        .inspect_err(|err| {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(err.clone());
+        })?;
 
         let spec = discover_launch_spec(
             exe_dir,
@@ -382,6 +387,7 @@ impl BackendManager {
                 terminate_child_tree(&mut child);
                 return Err("Backend startup cancelled during shutdown.".to_string());
             }
+            guard.port = launch_port;
             guard.child = Some(child);
             guard.starting = false;
             reset_guard.disarm();
@@ -390,13 +396,16 @@ impl BackendManager {
             guard.last_error = None;
         }
 
-        if let Err(err) = self.wait_until_ready(spec.startup_timeout(), epoch) {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.last_error = Some(err.clone());
-            return Err(err);
-        }
+        let ready_port = match self.wait_until_ready(spec.startup_timeout(), epoch) {
+            Ok(port) => port,
+            Err(err) => {
+                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
 
-        Ok(self.status_with_reachable(true))
+        Ok(self.status_with_reachable(ready_port, true))
     }
 
     /// Stops ONLY the child process tree spawned by this desktop shell without performing
@@ -405,6 +414,7 @@ impl BackendManager {
         let mut child_to_stop = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.stop_epoch = guard.stop_epoch.saturating_add(1);
+            guard.port = self.inner.configured_port;
             guard.child.take()
         };
         if let Some(ref mut child) = child_to_stop {
@@ -412,30 +422,34 @@ impl BackendManager {
         }
     }
 
-    fn wait_until_ready(&self, timeout: Duration, epoch: u64) -> Result<(), String> {
+    fn wait_until_ready(&self, timeout: Duration, epoch: u64) -> Result<u16, String> {
         let deadline = Instant::now() + timeout;
+        let mut last_probed_port = self.current_port();
         while Instant::now() < deadline {
-            let probe_port = self.current_port();
-            if is_buenzli_backend_healthy(probe_port, PROBE_TIMEOUT) {
-                return Ok(());
-            }
-            {
+            let (probe_port, should_probe) = {
                 let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.stop_epoch != epoch {
                     return Err("Backend startup cancelled during shutdown.".to_string());
                 }
-                if !poll_managed_child(&mut guard) && !guard.starting {
+                let running = poll_managed_child(&mut guard, self.inner.configured_port);
+                if !running && !guard.starting {
                     return Err(guard.last_error.clone().unwrap_or_else(|| {
                         "Local backend exited before listening on 127.0.0.1. Ensure Erlang/Gleam is installed or run `make serve`."
                             .to_string()
                     }));
                 }
+                (guard.port, running)
+            };
+            last_probed_port = probe_port;
+            if should_probe
+                && probe_backend_health(probe_port, PROBE_TIMEOUT) == HealthProbe::Healthy
+            {
+                return Ok(probe_port);
             }
             std::thread::sleep(STARTUP_POLL_INTERVAL);
         }
         Err(format!(
-            "Timed out waiting for local backend on 127.0.0.1:{}",
-            self.current_port()
+            "Timed out waiting for local backend on 127.0.0.1:{last_probed_port}"
         ))
     }
 }
@@ -487,7 +501,7 @@ fn terminate_child_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn poll_managed_child(state: &mut BackendState) -> bool {
+fn poll_managed_child(state: &mut BackendState, configured_port: u16) -> bool {
     let Some(child) = state.child.as_mut() else {
         return false;
     };
@@ -495,15 +509,24 @@ fn poll_managed_child(state: &mut BackendState) -> bool {
         Ok(None) => true,
         Ok(Some(_)) | Err(_) => {
             state.child = None;
+            state.port = configured_port;
             false
         }
     }
 }
 
-pub fn parse_port(raw: Option<&str>) -> u16 {
-    raw.and_then(|v| v.trim().parse::<u16>().ok())
+pub fn parse_port_config(raw: Option<&str>) -> (u16, bool) {
+    match raw
+        .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|&p| p >= 1)
-        .unwrap_or(DEFAULT_BACKEND_PORT)
+    {
+        Some(port) => (port, true),
+        None => (DEFAULT_BACKEND_PORT, false),
+    }
+}
+
+pub fn parse_port(raw: Option<&str>) -> u16 {
+    parse_port_config(raw).0
 }
 
 pub fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
@@ -521,42 +544,79 @@ pub fn api_url_for_port(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// Probes `GET http://127.0.0.1:<port>/api/health` and returns `true` ONLY if a genuine
-/// `buenzli` backend responds with HTTP 200 and `{"status":"ok",...,"repo":...}`.
-/// This prevents non-buenzli services or WSL/Docker port relays from blocking auto-start.
-pub fn is_buenzli_backend_healthy(port: u16, timeout: Duration) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+fn is_valid_health_response(resp: &str) -> bool {
+    let Some((headers, body)) = resp.split_once("\r\n\r\n") else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req =
-        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
+    let status_line = headers.lines().next().unwrap_or("");
+    let status_ok = status_line.starts_with("HTTP/1.1 200 ")
+        || status_line.starts_with("HTTP/1.0 200 ")
+        || status_line == "HTTP/1.1 200"
+        || status_line == "HTTP/1.0 200";
+    if !status_ok {
         return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    val.get("status").and_then(|v| v.as_str()) == Some("ok")
+        && val.get("repo").and_then(|v| v.as_str()).is_some()
+}
+
+/// Probes `GET http://127.0.0.1:<port>/api/health` with a strict total wall-clock deadline.
+/// Returns `Healthy` only for a genuine `buenzli` backend, `OccupiedByOther` if another local
+/// service/relay (including `0.0.0.0:<port>` listeners) accepted the connection, or `Unreachable`.
+pub fn probe_backend_health(port: u16, timeout: Duration) -> HealthProbe {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return HealthProbe::Unreachable;
+    };
+    let deadline = Instant::now() + timeout;
+    let _ = stream.set_write_timeout(Some(timeout));
+    // Use HTTP/1.0 so mist closes the connection immediately after writing /api/health.
+    let req =
+        format!("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return HealthProbe::OccupiedByOther;
     }
     let mut buf = [0u8; MAX_HEALTH_RESPONSE_BYTES];
     let mut total = 0usize;
     while total < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut buf[total..]) {
             Ok(0) => break,
-            Ok(n) => total += n,
+            Ok(n) => {
+                total += n;
+                if is_valid_health_response(&String::from_utf8_lossy(&buf[..total])) {
+                    return HealthProbe::Healthy;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    if total == 0 {
-        return false;
+    if total > 0 && is_valid_health_response(&String::from_utf8_lossy(&buf[..total])) {
+        HealthProbe::Healthy
+    } else {
+        HealthProbe::OccupiedByOther
     }
-    let resp = String::from_utf8_lossy(&buf[..total]);
-    let status_ok = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
-    status_ok && resp.contains("\"status\":\"ok\"") && resp.contains("\"repo\"")
 }
 
-/// Returns `preferred` if bindable on `127.0.0.1`; otherwise picks an OS-assigned free loopback
-/// port unless the user explicitly pinned `BUENZLI_BACKEND_PORT`.
-pub fn pick_available_port(preferred: u16, pinned: bool) -> Result<u16, String> {
-    if TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], preferred))).is_ok() {
+/// Returns `preferred` if bindable on `127.0.0.1` and not already occupied; otherwise allocates
+/// a free OS loopback port unless the user explicitly pinned `BUENZLI_BACKEND_PORT`.
+pub fn pick_available_port(
+    preferred: u16,
+    pinned: bool,
+    occupied_by_other: bool,
+) -> Result<u16, String> {
+    if !occupied_by_other
+        && preferred >= 1
+        && TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], preferred))).is_ok()
+    {
         return Ok(preferred);
     }
     if pinned {
@@ -826,10 +886,14 @@ mod tests {
 
     #[test]
     fn parses_ports_and_bool_flags_safely() {
-        assert_eq!(parse_port(None), DEFAULT_BACKEND_PORT);
-        assert_eq!(parse_port(Some("")), DEFAULT_BACKEND_PORT);
-        assert_eq!(parse_port(Some("0")), DEFAULT_BACKEND_PORT);
-        assert_eq!(parse_port(Some("99999")), DEFAULT_BACKEND_PORT);
+        assert_eq!(parse_port_config(None), (DEFAULT_BACKEND_PORT, false));
+        assert_eq!(parse_port_config(Some("")), (DEFAULT_BACKEND_PORT, false));
+        assert_eq!(parse_port_config(Some("0")), (DEFAULT_BACKEND_PORT, false));
+        assert_eq!(
+            parse_port_config(Some("99999")),
+            (DEFAULT_BACKEND_PORT, false)
+        );
+        assert_eq!(parse_port_config(Some("4950")), (4950, true));
         assert_eq!(parse_port(Some("4950")), 4950);
         assert_eq!(api_url_for_port(4950), "http://127.0.0.1:4950");
 
@@ -875,6 +939,7 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.contains(&"-pa".to_string()));
+        assert!(args.contains(&"-noinput".to_string()));
         assert!(args.contains(&"-noshell".to_string()));
         assert!(args.contains(&"serve".to_string()));
         assert!(args.contains(&"4800".to_string()));
@@ -1031,7 +1096,7 @@ mod tests {
 
     #[test]
     fn probes_genuine_buenzli_health_and_falls_back_when_port_is_occupied() {
-        // 1. A non-buenzli TCP listener (like wslrelay.exe closing immediately) is NOT healthy
+        // 1. Dummy TCP listener closing immediately (like wslrelay.exe) -> OccupiedByOther
         let dummy = TcpListener::bind("127.0.0.1:0").unwrap();
         let dummy_port = dummy.local_addr().unwrap().port();
         let dummy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1046,18 +1111,66 @@ mod tests {
             }
         });
 
-        assert!(!is_buenzli_backend_healthy(
-            dummy_port,
-            Duration::from_millis(200)
-        ));
-        let fallback_port = pick_available_port(dummy_port, false).unwrap();
+        assert_eq!(
+            probe_backend_health(dummy_port, Duration::from_millis(250)),
+            HealthProbe::OccupiedByOther
+        );
+        let fallback_port = pick_available_port(dummy_port, false, true).unwrap();
         assert_ne!(fallback_port, dummy_port);
-        assert!(pick_available_port(dummy_port, true).is_err());
+        assert_ne!(pick_available_port(0, false, false).unwrap(), 0);
+        assert!(pick_available_port(dummy_port, true, true).is_err());
+
+        // Pinned manager fails with clear error & preserves configured port
+        let pinned_mgr = BackendManager::new_with_options(dummy_port, true, true, None);
+        let pinned_err = pinned_mgr
+            .ensure_started_with_paths(None, None)
+            .unwrap_err();
+        assert!(pinned_err.contains("already occupied"));
+        assert_eq!(pinned_mgr.current_port(), dummy_port);
+
+        // Unpinned manager whose spawn fails MUST NOT remain stuck on an ephemeral fallback port
+        let empty = unique_temp_dir("no-backend-occupied");
+        let unpinned_mgr = BackendManager::new(dummy_port, None);
+        assert!(unpinned_mgr
+            .ensure_started_with_paths(Some(&empty), Some(&empty))
+            .is_err());
+        assert_eq!(unpinned_mgr.current_port(), dummy_port);
 
         dummy_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = dummy_handle.join();
 
-        // 2. A genuine /api/health 200 responder IS detected and left untouched by stop_managed_child
+        // 2. Foreign HTTP 200 responder (non-buenzli JSON) -> OccupiedByOther
+        let foreign = TcpListener::bind("127.0.0.1:0").unwrap();
+        let foreign_port = foreign.local_addr().unwrap().port();
+        let foreign_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let foreign_stop_bg = foreign_stop.clone();
+        let foreign_handle = std::thread::spawn(move || {
+            let _ = foreign.set_nonblocking(true);
+            while !foreign_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = foreign.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut req_buf = [0u8; 256];
+                    let _ = stream.read(&mut req_buf);
+                    let body = "{\"ok\":true,\"service\":\"other\"}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert_eq!(
+            probe_backend_health(foreign_port, Duration::from_millis(250)),
+            HealthProbe::OccupiedByOther
+        );
+        foreign_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = foreign_handle.join();
+
+        // 3. Genuine /api/health 200 responder (even if server keeps socket open!) returns fast & Healthy
         let health_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let health_port = health_listener.local_addr().unwrap().port();
         let health_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1066,25 +1179,35 @@ mod tests {
             let _ = health_listener.set_nonblocking(true);
             while !health_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Ok((mut stream, _)) = health_listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                     let mut req_buf = [0u8; 256];
                     let _ = stream.read(&mut req_buf);
                     let body = "{\"status\":\"ok\",\"version\":\"0.1.0\",\"repo\":\"buenzli\"}";
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
                     let _ = stream.flush();
+                    // Hold socket briefly open to verify client returns immediately upon complete JSON
+                    std::thread::sleep(Duration::from_millis(120));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
 
-        assert!(is_buenzli_backend_healthy(
-            health_port,
-            Duration::from_millis(300)
-        ));
+        let probe_start = Instant::now();
+        assert_eq!(
+            probe_backend_health(health_port, Duration::from_secs(2)),
+            HealthProbe::Healthy
+        );
+        assert!(
+            probe_start.elapsed() < Duration::from_millis(500),
+            "keep-alive health probe should return immediately, took {:?}",
+            probe_start.elapsed()
+        );
         let mgr = BackendManager::new(health_port, None);
         let status = mgr.ensure_started().unwrap();
         assert!(status.reachable);
@@ -1092,26 +1215,20 @@ mod tests {
         assert_eq!(status.port, health_port);
 
         mgr.stop_managed_child();
-        assert!(is_buenzli_backend_healthy(
-            health_port,
-            Duration::from_millis(300)
-        ));
+        assert_eq!(
+            probe_backend_health(health_port, Duration::from_millis(300)),
+            HealthProbe::Healthy
+        );
 
         health_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = health_handle.join();
 
-        // 3. Error paths: missing launch spec & missing repo dir record last_error cleanly
+        // 4. Error paths: missing repo dir records clear last_error cleanly
         let unused_port = {
             let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
             tmp.local_addr().unwrap().port()
         };
-        let empty = unique_temp_dir("no-backend");
         let mgr_err = BackendManager::new(unused_port, Some(empty.join("nonexistent")));
-        assert!(mgr_err
-            .ensure_started_with_paths(Some(&empty), Some(&empty))
-            .is_err());
-        assert!(mgr_err.status().last_error.is_some());
-
         let ship_ebin = empty.join("backend-shipment").join("buenzli").join("ebin");
         std::fs::create_dir_all(&ship_ebin).unwrap();
         let err = mgr_err
