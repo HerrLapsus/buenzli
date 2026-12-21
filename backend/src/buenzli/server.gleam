@@ -127,13 +127,37 @@ fn has_control_char(text: String) -> Bool {
   })
 }
 
+fn is_ascii_letter(cp: UtfCodepoint) -> Bool {
+  let code = string.utf_codepoint_to_int(cp)
+  { code >= 65 && code <= 90 } || { code >= 97 && code <= 122 }
+}
+
+/// Cross-platform absolute path check supporting POSIX (`/path`),
+/// Windows drive-rooted (`C:\path`, `C:/path`), and Windows UNC (`\\server\share`) paths.
+pub fn is_absolute_path(path: String) -> Bool {
+  case filepath.is_absolute(path) || string.starts_with(path, "\\\\") {
+    True -> True
+    False ->
+      case string.to_utf_codepoints(path) {
+        [drive, colon, sep, ..] -> {
+          let colon_code = string.utf_codepoint_to_int(colon)
+          let sep_code = string.utf_codepoint_to_int(sep)
+          is_ascii_letter(drive)
+          && colon_code == 58
+          && { sep_code == 47 || sep_code == 92 }
+        }
+        _ -> False
+      }
+  }
+}
+
 pub fn validate_repo_dir(raw_path: String) -> Result(String, String) {
   let clean = string.trim(raw_path)
   case clean == "" || has_control_char(clean) {
     True ->
       Error("Repository path cannot be empty or contain control characters")
     False ->
-      case filepath.is_absolute(clean) {
+      case is_absolute_path(clean) {
         False -> Error("Repository path must be an absolute directory path")
         True ->
           case simplifile.is_directory(clean) {

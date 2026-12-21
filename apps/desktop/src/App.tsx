@@ -174,7 +174,6 @@ export default function App() {
 
     let savedRepoToRestore: string | null = null;
     if (!restoredSavedRepo && !opts?.knownHealth) {
-      restoredSavedRepo = true;
       try {
         const raw = window.localStorage.getItem("buenzli.lastRepoDir");
         if (raw && raw.trim()) {
@@ -197,6 +196,7 @@ export default function App() {
       } else if (savedRepoToRestore) {
         h = await fetchHealth();
         if (seq !== loadSeq) return;
+        restoredSavedRepo = true;
         setHealth(h);
         if (savedRepoToRestore !== h.repo_dir) {
           try {
@@ -216,6 +216,7 @@ export default function App() {
           listReviews(),
         ]);
         if (seq !== loadSeq) return;
+        restoredSavedRepo = true;
         setHealth(h);
       }
 
@@ -225,7 +226,9 @@ export default function App() {
       if (h.repo_dir && !showRepoSwitcher()) {
         setRepoInput(h.repo_dir);
       }
-      if (!reviewStore.review && existing.length > 0) {
+      if (opts?.knownHealth) {
+        setShowLauncher(true);
+      } else if (!reviewStore.review && existing.length > 0) {
         const latest = await fetchReview(existing[0].id, controller.signal);
         if (seq !== loadSeq || reviewStore.review) return;
         setReviewStore("review", reconcile(latest, { key: "id" }));

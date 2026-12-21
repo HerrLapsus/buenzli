@@ -319,11 +319,21 @@ pub fn config_endpoint_and_repo_label_windows_test() {
 }
 
 pub fn validate_repo_dir_checks_real_filesystem_and_control_chars_test() {
+  // Cross-platform absolute path detection (POSIX + Windows drive-rooted + UNC)
+  server.is_absolute_path("/repos/buenzli") |> should.be_true
+  server.is_absolute_path("C:\\Users\\dev\\buenzli") |> should.be_true
+  server.is_absolute_path("d:/work/buenzli") |> should.be_true
+  server.is_absolute_path("\\\\server\\share\\buenzli") |> should.be_true
+  server.is_absolute_path(".") |> should.be_false
+  server.is_absolute_path("../backend") |> should.be_false
+  server.is_absolute_path("C:relative\\path") |> should.be_false
+
   // Reject empty, whitespace, control chars, relative paths, missing dirs, and regular files
   server.validate_repo_dir("") |> should.be_error
   server.validate_repo_dir("   ") |> should.be_error
   server.validate_repo_dir(".") |> should.be_error
   server.validate_repo_dir("../backend") |> should.be_error
+  server.validate_repo_dir("C:relative") |> should.be_error
   server.validate_repo_dir("/tmp/bad\u{0000}dir") |> should.be_error
   server.validate_repo_dir("/tmp/bad\ndir") |> should.be_error
 
