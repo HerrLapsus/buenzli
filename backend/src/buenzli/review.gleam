@@ -136,15 +136,6 @@ pub fn parse_severity(raw: String) -> Result(Severity, Nil) {
   }
 }
 
-pub fn severity_rank(severity: Severity) -> Int {
-  case severity {
-    Critical -> 4
-    Major -> 3
-    Minor -> 2
-    Nit -> 1
-  }
-}
-
 pub fn risk_label(risk: RiskLevel) -> String {
   case risk {
     Low -> "low"
@@ -159,14 +150,6 @@ pub fn parse_risk(raw: String) -> Result(RiskLevel, Nil) {
     "medium" | "med" -> Ok(Medium)
     "high" -> Ok(High)
     _ -> Error(Nil)
-  }
-}
-
-pub fn risk_rank(risk: RiskLevel) -> Int {
-  case risk {
-    High -> 3
-    Medium -> 2
-    Low -> 1
   }
 }
 
@@ -192,13 +175,10 @@ pub fn normalize_location(
   start_line: Int,
   end_line: Int,
 ) -> CodeLocation {
+  let clean_path = normalize_path(path)
   let clean_start = int.max(start_line, 1)
   let clean_end = int.max(end_line, clean_start)
-  CodeLocation(
-    path: string.trim(path),
-    start_line: clean_start,
-    end_line: clean_end,
-  )
+  CodeLocation(path: clean_path, start_line: clean_start, end_line: clean_end)
 }
 
 pub fn fingerprint(
@@ -206,12 +186,8 @@ pub fn fingerprint(
   facet: Facet,
   title: String,
 ) -> String {
-  let slug =
-    title
-    |> string.lowercase
-    |> string.trim
-    |> string.replace(" ", "-")
-  location.path
+  let slug = slugify(title)
+  normalize_path(location.path)
   <> ":"
   <> int.to_string(location.start_line)
   <> ":"
@@ -237,25 +213,28 @@ pub fn is_blocking(finding: Finding, bar: QualityBar) -> Bool {
 }
 
 pub fn evaluate_bar(findings: List(Finding), bar: QualityBar) -> BarVerdict {
-  let blockers = list.filter(findings, fn(f) { is_blocking(f, bar) })
-  case blockers {
+  let reasons =
+    list.filter_map(findings, fn(f) {
+      case is_blocking(f, bar) {
+        True ->
+          Ok(
+            "["
+            <> severity_label(f.severity)
+            <> "/"
+            <> facet_label(f.facet)
+            <> "] "
+            <> f.location.path
+            <> ":"
+            <> int.to_string(f.location.start_line)
+            <> " - "
+            <> f.title,
+          )
+        False -> Error(Nil)
+      }
+    })
+  case reasons {
     [] -> Ready
-    _ -> {
-      let reasons =
-        list.map(blockers, fn(f) {
-          "["
-          <> severity_label(f.severity)
-          <> "/"
-          <> facet_label(f.facet)
-          <> "] "
-          <> f.location.path
-          <> ":"
-          <> int.to_string(f.location.start_line)
-          <> " - "
-          <> f.title
-        })
-      Blocked(reasons)
-    }
+    _ -> Blocked(reasons)
   }
 }
 
@@ -264,9 +243,10 @@ pub fn apply_settled(
   settled_ids: Set(String),
 ) -> List(Finding) {
   list.map(findings, fn(finding) {
-    case set.contains(settled_ids, finding.id) {
-      True -> Finding(..finding, status: Dismissed)
-      False -> finding
+    case finding.status, set.contains(settled_ids, finding.id) {
+      Fixed, _ -> finding
+      _, True -> Finding(..finding, status: Dismissed)
+      _, False -> finding
     }
   })
 }
@@ -274,17 +254,26 @@ pub fn apply_settled(
 pub fn merge_findings(findings: List(Finding)) -> List(Finding) {
   let grouped: Dict(#(String, Facet), List(Finding)) =
     list.fold(findings, dict.new(), fn(acc, finding) {
-      let key = #(finding.location.path, finding.facet)
+      let normalized =
+        Finding(
+          ..finding,
+          location: normalize_location(
+            finding.location.path,
+            finding.location.start_line,
+            finding.location.end_line,
+          ),
+        )
+      let key = #(normalized.location.path, normalized.facet)
       let bucket = case dict.get(acc, key) {
-        Ok(existing) -> merge_into_bucket(existing, finding)
-        Error(Nil) -> [finding]
+        Ok(existing) -> [normalized, ..existing]
+        Error(Nil) -> [normalized]
       }
       dict.insert(acc, key, bucket)
     })
 
   grouped
   |> dict.values
-  |> list.flatten
+  |> list.flat_map(merge_bucket)
   |> sort_findings
 }
 
@@ -292,53 +281,88 @@ pub fn sort_findings(findings: List(Finding)) -> List(Finding) {
   list.sort(findings, compare_findings)
 }
 
-fn merge_into_bucket(
-  bucket: List(Finding),
-  incoming: Finding,
+fn merge_bucket(bucket: List(Finding)) -> List(Finding) {
+  case list.sort(bucket, compare_by_span) {
+    [] -> []
+    [first, ..rest] ->
+      sweep_clusters(rest, first, [], first.location.end_line, [])
+  }
+}
+
+fn sweep_clusters(
+  remaining: List(Finding),
+  cluster_head: Finding,
+  cluster_tail: List(Finding),
+  cluster_end: Int,
+  acc: List(Finding),
 ) -> List(Finding) {
-  case bucket {
-    [] -> [incoming]
-    [head, ..tail] ->
-      case locations_overlap(head.location, incoming.location) {
-        True -> [combine_findings(head, incoming), ..tail]
-        False -> [head, ..merge_into_bucket(tail, incoming)]
+  case remaining {
+    [] -> [finalize_cluster(cluster_head, cluster_tail), ..acc]
+    [next, ..rest] ->
+      case next.location.start_line <= cluster_end + 2 {
+        True ->
+          sweep_clusters(
+            rest,
+            cluster_head,
+            [next, ..cluster_tail],
+            int.max(cluster_end, next.location.end_line),
+            acc,
+          )
+        False ->
+          sweep_clusters(rest, next, [], next.location.end_line, [
+            finalize_cluster(cluster_head, cluster_tail),
+            ..acc
+          ])
       }
   }
 }
 
-fn locations_overlap(a: CodeLocation, b: CodeLocation) -> Bool {
-  a.start_line <= b.end_line + 2 && b.start_line <= a.end_line + 2
-}
-
-fn combine_findings(primary: Finding, secondary: Finding) -> Finding {
-  let merged_location =
-    CodeLocation(
-      path: primary.location.path,
-      start_line: int.min(
-        primary.location.start_line,
-        secondary.location.start_line,
-      ),
-      end_line: int.max(primary.location.end_line, secondary.location.end_line),
-    )
-  let severity = max_severity(primary.severity, secondary.severity)
-  let impact = max_risk(primary.impact, secondary.impact)
-  let likelihood = max_risk(primary.likelihood, secondary.likelihood)
-  let suggestion = case primary.suggestion {
-    Some(_) as existing -> existing
-    None -> secondary.suggestion
+fn finalize_cluster(head: Finding, tail: List(Finding)) -> Finding {
+  let ranked = list.sort([head, ..tail], compare_primary_priority)
+  let primary = case ranked {
+    [top, ..] -> top
+    [] -> head
   }
+  let min_start =
+    list.fold(ranked, primary.location.start_line, fn(acc, f) {
+      int.min(acc, f.location.start_line)
+    })
+  let max_end =
+    list.fold(ranked, primary.location.end_line, fn(acc, f) {
+      int.max(acc, f.location.end_line)
+    })
+  let suggestion =
+    list.find_map(ranked, fn(f) {
+      case f.suggestion {
+        Some(text) -> Ok(text)
+        None -> Error(Nil)
+      }
+    })
+    |> option.from_result
   let sources =
-    list.append(primary.sources, secondary.sources)
+    ranked
+    |> list.flat_map(fn(f) { f.sources })
     |> list.unique
-  let status = case primary.status, secondary.status {
-    Open, _ | _, Open -> Open
-    Accepted, _ | _, Accepted -> Accepted
-    Fixed, _ | _, Fixed -> Fixed
-    Dismissed, Dismissed -> Dismissed
-  }
+  let status =
+    list.fold(ranked, primary.status, fn(acc, f) { merge_status(acc, f.status) })
+  let severity =
+    list.fold(ranked, primary.severity, fn(acc, f) {
+      max_severity(acc, f.severity)
+    })
+  let impact =
+    list.fold(ranked, primary.impact, fn(acc, f) { max_risk(acc, f.impact) })
+  let likelihood =
+    list.fold(ranked, primary.likelihood, fn(acc, f) {
+      max_risk(acc, f.likelihood)
+    })
+
   Finding(
     ..primary,
-    location: merged_location,
+    location: CodeLocation(
+      path: primary.location.path,
+      start_line: min_start,
+      end_line: max_end,
+    ),
     severity: severity,
     impact: impact,
     likelihood: likelihood,
@@ -346,6 +370,32 @@ fn combine_findings(primary: Finding, secondary: Finding) -> Finding {
     sources: sources,
     status: status,
   )
+}
+
+fn merge_status(a: FindingStatus, b: FindingStatus) -> FindingStatus {
+  case a, b {
+    Open, _ | _, Open -> Open
+    Accepted, _ | _, Accepted -> Accepted
+    Fixed, _ | _, Fixed -> Fixed
+    Dismissed, Dismissed -> Dismissed
+  }
+}
+
+fn severity_rank(severity: Severity) -> Int {
+  case severity {
+    Critical -> 4
+    Major -> 3
+    Minor -> 2
+    Nit -> 1
+  }
+}
+
+fn risk_rank(risk: RiskLevel) -> Int {
+  case risk {
+    High -> 3
+    Medium -> 2
+    Low -> 1
+  }
 }
 
 fn max_severity(a: Severity, b: Severity) -> Severity {
@@ -362,13 +412,95 @@ fn max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
   }
 }
 
+fn normalize_path(path: String) -> String {
+  let unix_path =
+    path
+    |> string.trim
+    |> string.replace("\\", "/")
+  strip_leading_dot_slash(unix_path)
+}
+
+fn strip_leading_dot_slash(path: String) -> String {
+  case string.starts_with(path, "./") {
+    True -> strip_leading_dot_slash(string.drop_start(path, 2))
+    False -> path
+  }
+}
+
+fn slugify(title: String) -> String {
+  title
+  |> string.lowercase
+  |> string.replace(":", " ")
+  |> string.replace("\t", " ")
+  |> string.replace("\n", " ")
+  |> string.replace("\r", " ")
+  |> string.split(" ")
+  |> list.filter(fn(part) { part != "" })
+  |> string.join("-")
+}
+
+fn compare_by_span(a: Finding, b: Finding) -> Order {
+  case int.compare(a.location.start_line, b.location.start_line) {
+    Eq ->
+      case int.compare(a.location.end_line, b.location.end_line) {
+        Eq -> string.compare(a.id, b.id)
+        ord -> ord
+      }
+    ord -> ord
+  }
+}
+
+fn compare_primary_priority(a: Finding, b: Finding) -> Order {
+  case int.compare(severity_rank(b.severity), severity_rank(a.severity)) {
+    Eq ->
+      case int.compare(risk_rank(b.impact), risk_rank(a.impact)) {
+        Eq ->
+          case int.compare(risk_rank(b.likelihood), risk_rank(a.likelihood)) {
+            Eq ->
+              case string.compare(a.id, b.id) {
+                Eq -> string.compare(a.title, b.title)
+                ord -> ord
+              }
+            ord -> ord
+          }
+        ord -> ord
+      }
+    ord -> ord
+  }
+}
+
 fn compare_findings(a: Finding, b: Finding) -> Order {
   case int.compare(severity_rank(b.severity), severity_rank(a.severity)) {
     Eq ->
       case int.compare(risk_rank(b.impact), risk_rank(a.impact)) {
         Eq ->
-          case string.compare(a.location.path, b.location.path) {
-            Eq -> int.compare(a.location.start_line, b.location.start_line)
+          case int.compare(risk_rank(b.likelihood), risk_rank(a.likelihood)) {
+            Eq ->
+              case string.compare(a.location.path, b.location.path) {
+                Eq ->
+                  case
+                    int.compare(a.location.start_line, b.location.start_line)
+                  {
+                    Eq ->
+                      case
+                        int.compare(a.location.end_line, b.location.end_line)
+                      {
+                        Eq ->
+                          case
+                            string.compare(
+                              facet_label(a.facet),
+                              facet_label(b.facet),
+                            )
+                          {
+                            Eq -> string.compare(a.id, b.id)
+                            ord -> ord
+                          }
+                        ord -> ord
+                      }
+                    ord -> ord
+                  }
+                ord -> ord
+              }
             ord -> ord
           }
         ord -> ord
