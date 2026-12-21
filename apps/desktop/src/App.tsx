@@ -158,36 +158,68 @@ export default function App() {
     }
   };
 
-  const refreshConnection = async () => {
+  const refreshConnection = async (opts?: {
+    skipUrlSync?: boolean;
+    knownHealth?: HealthResponse;
+  }) => {
     const seq = ++loadSeq;
     activeFetchController?.abort();
     const controller = new AbortController();
     activeFetchController = controller;
     setConnectError(null);
-    await syncTauriBackendUrl();
-    if (seq !== loadSeq) return;
-    try {
-      let h = await fetchHealth();
+    if (!opts?.skipUrlSync) {
+      await syncTauriBackendUrl();
       if (seq !== loadSeq) return;
-      if (!restoredSavedRepo) {
-        restoredSavedRepo = true;
-        try {
-          const savedRepo = window.localStorage.getItem("buenzli.lastRepoDir");
-          if (savedRepo && savedRepo.trim() && savedRepo !== h.repo_dir) {
-            await switchRepo(savedRepo);
-            h = await fetchHealth();
-            if (seq !== loadSeq) return;
-          }
-        } catch {
-          // Ignore unavailable/moved saved repo path and stay on backend default
+    }
+
+    let savedRepoToRestore: string | null = null;
+    if (!restoredSavedRepo && !opts?.knownHealth) {
+      restoredSavedRepo = true;
+      try {
+        const raw = window.localStorage.getItem("buenzli.lastRepoDir");
+        if (raw && raw.trim()) {
+          savedRepoToRestore = raw.trim();
         }
+      } catch {
+        savedRepoToRestore = null;
       }
-      const [cfg, existing] = await Promise.all([
-        fetchConfig(),
-        listReviews(),
-      ]);
+    }
+
+    try {
+      let h: HealthResponse;
+      let cfg: ConfigResponse;
+      let existing: ReviewSummary[];
+
+      if (opts?.knownHealth) {
+        h = opts.knownHealth;
+        setHealth(h);
+        [cfg, existing] = await Promise.all([fetchConfig(), listReviews()]);
+      } else if (savedRepoToRestore) {
+        h = await fetchHealth();
+        if (seq !== loadSeq) return;
+        setHealth(h);
+        if (savedRepoToRestore !== h.repo_dir) {
+          try {
+            const switched = await switchRepo(savedRepoToRestore);
+            if (seq !== loadSeq) return;
+            h = { ...h, repo: switched.repo, repo_dir: switched.repo_dir };
+            setHealth(h);
+          } catch {
+            // Saved repo moved/invalid — stay on backend default cleanly
+          }
+        }
+        [cfg, existing] = await Promise.all([fetchConfig(), listReviews()]);
+      } else {
+        [h, cfg, existing] = await Promise.all([
+          fetchHealth(),
+          fetchConfig(),
+          listReviews(),
+        ]);
+        if (seq !== loadSeq) return;
+        setHealth(h);
+      }
+
       if (seq !== loadSeq) return;
-      setHealth(h);
       setConfig(cfg);
       setReviews(existing);
       if (h.repo_dir && !showRepoSwitcher()) {
@@ -203,10 +235,14 @@ export default function App() {
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (seq !== loadSeq) return;
-      setHealth(null);
-      setConnectError(
-        toErrorMessage(err, "Unable to reach buenzli backend"),
-      );
+      const msg = toErrorMessage(err, "Unable to reach buenzli backend");
+      if (health()) {
+        // Backend is alive (e.g. repo config error) — keep topbar repo switcher accessible
+        setRepoSwitchError(msg);
+        setShowRepoSwitcher(true);
+      } else {
+        setConnectError(msg);
+      }
     }
   };
 
@@ -218,7 +254,7 @@ export default function App() {
       if (status.api_url) {
         setApiBaseUrl(setApiBase(status.api_url));
       }
-      await refreshConnection();
+      await refreshConnection({ skipUrlSync: true });
     } catch (err) {
       setConnectError(toErrorMessage(err, "Failed to start local backend"));
     } finally {
@@ -232,7 +268,7 @@ export default function App() {
       if (status && !status.reachable && (status.starting || status.auto_start)) {
         await handleStartLocalBackend();
       } else {
-        await refreshConnection();
+        await refreshConnection({ skipUrlSync: true });
       }
     })();
   });
@@ -563,8 +599,21 @@ export default function App() {
       } catch {
         // Ignore storage restrictions
       }
+      // Clear repo-scoped UI state from the previous repository
+      setReviewStore("review", null);
+      setSelectedFindingId(null);
+      setPostMergeReport(null);
+      setPostMergeError(null);
+      setLauncherError(null);
       setShowRepoSwitcher(false);
-      await refreshConnection();
+      const prev = health();
+      const updatedHealth: HealthResponse | undefined = prev
+        ? { ...prev, repo: res.repo, repo_dir: res.repo_dir }
+        : undefined;
+      await refreshConnection({
+        skipUrlSync: true,
+        knownHealth: updatedHealth,
+      });
       flashNotice(`Switched repository to ${res.repo}`);
     } catch (err) {
       setRepoSwitchError(

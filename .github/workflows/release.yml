@@ -168,7 +168,7 @@ jobs:
           cp -a "$OTP_ROOT/erts-$ERTS_VSN" stage/erlang-runtime/
           cp -a "$OTP_ROOT/bin/"*.boot stage/erlang-runtime/bin/
           cp -a "$OTP_ROOT/releases/"* stage/erlang-runtime/releases/
-          for app in kernel stdlib compiler crypto asn1 public_key ssl inets sasl runtime_tools; do
+          for app in kernel stdlib crypto asn1 public_key ssl inets sasl runtime_tools; do
             for d in "$OTP_ROOT/lib/${app}-"*; do
               if [ -d "$d" ]; then cp -a "$d" stage/erlang-runtime/lib/; fi
             done
@@ -177,16 +177,23 @@ jobs:
                  stage/erlang-runtime/lib/*/doc stage/erlang-runtime/lib/*/examples \
                  "stage/erlang-runtime/erts-$ERTS_VSN/src" \
                  "stage/erlang-runtime/erts-$ERTS_VSN/include" \
-                 "stage/erlang-runtime/erts-$ERTS_VSN/doc"
+                 "stage/erlang-runtime/erts-$ERTS_VSN/doc" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/lib" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/bin/dialyzer" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/bin/typer" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/bin/ct_run" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/bin/escript" \
+                 "stage/erlang-runtime/erts-$ERTS_VSN/bin/erlc"
 
-          # Verify bundled runtime boots with completely empty PATH (zero host Erlang dependency)
+          # Verify bundled runtime boots strictly from staged directory with completely empty PATH
           STAGE_ABS=$(cd stage && pwd)
+          EXPECTED_ROOT="$STAGE_ABS/erlang-runtime"
           OUT=$(env -i \
-            ROOTDIR="$STAGE_ABS/erlang-runtime" \
-            BINDIR="$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin" \
+            ROOTDIR="$EXPECTED_ROOT" \
+            BINDIR="$EXPECTED_ROOT/erts-$ERTS_VSN/bin" \
             EMU=beam \
             PROGNAME=erl \
-            "$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin/erlexec" \
+            "$EXPECTED_ROOT/erts-$ERTS_VSN/bin/erlexec" \
             -pa "$STAGE_ABS"/backend-shipment/*/ebin \
             -eval 'buenzli@@main:run(buenzli)' \
             -noshell \
@@ -194,16 +201,16 @@ jobs:
           echo "Zero-PATH smoke output: $OUT"
           echo "$OUT" | grep -q "buenzli"
 
-          CRYPTO_OUT=$(env -i \
-            ROOTDIR="$STAGE_ABS/erlang-runtime" \
-            BINDIR="$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin" \
+          PROBE_OUT=$(env -i \
+            ROOTDIR="$EXPECTED_ROOT" \
+            BINDIR="$EXPECTED_ROOT/erts-$ERTS_VSN/bin" \
             EMU=beam \
             PROGNAME=erl \
-            "$STAGE_ABS/erlang-runtime/erts-$ERTS_VSN/bin/erlexec" \
+            "$EXPECTED_ROOT/erts-$ERTS_VSN/bin/erlexec" \
             -noshell \
-            -eval '16 = byte_size(crypto:strong_rand_bytes(16)), {ok, _} = application:ensure_all_started(ssl), io:format("crypto_ssl_ok"), halt().')
-          echo "Crypto/SSL smoke output: $CRYPTO_OUT"
-          echo "$CRYPTO_OUT" | grep -q "crypto_ssl_ok"
+            -eval '16 = byte_size(crypto:strong_rand_bytes(16)), {ok, _} = application:ensure_all_started(ssl), {ok, _} = application:ensure_all_started(inets), io:format("ROOT=~s|OK", [code:root_dir()]), halt().')
+          echo "Runtime relocation & crypto/ssl/inets probe: $PROBE_OUT"
+          echo "$PROBE_OUT" | grep -Fq "ROOT=$EXPECTED_ROOT|OK"
 
           tar -czf "dist/buenzli-desktop-${LABEL}.tar.gz" -C stage .
 
@@ -231,12 +238,14 @@ jobs:
           Copy-Item (Join-Path $otpRoot "bin/*.boot") "stage/erlang-runtime/bin/"
           $binDlls = Get-ChildItem (Join-Path $otpRoot "bin") -Filter "*.dll" -ErrorAction SilentlyContinue
           if ($binDlls) {
-            Copy-Item $binDlls.FullName "stage/erlang-runtime/bin/"
             Copy-Item $binDlls.FullName "stage/erlang-runtime/erts-$ertsVsn/bin/"
           }
           Copy-Item -Recurse (Join-Path $otpRoot "releases/*") "stage/erlang-runtime/releases/"
 
-          $apps = @('kernel','stdlib','compiler','crypto','asn1','public_key','ssl','inets','sasl','runtime_tools')
+          # CRITICAL: Remove runner-specific erl.ini so OTP 27 erl.exe resolves ROOTDIR/BINDIR relatively!
+          Get-ChildItem "stage/erlang-runtime" -Recurse -Filter "erl.ini" -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          $apps = @('kernel','stdlib','crypto','asn1','public_key','ssl','inets','sasl','runtime_tools')
           foreach ($app in $apps) {
             $dirs = Get-ChildItem (Join-Path $otpRoot "lib") -Directory -Filter "$app-*"
             foreach ($d in $dirs) {
@@ -251,23 +260,51 @@ jobs:
             $ep = Join-Path "stage/erlang-runtime/erts-$ertsVsn" $prune
             if (Test-Path $ep) { Remove-Item -Recurse -Force $ep }
           }
+          $ertsLib = Join-Path "stage/erlang-runtime/erts-$ertsVsn" "lib"
+          if (Test-Path $ertsLib) { Remove-Item -Recurse -Force $ertsLib }
+          foreach ($unusedBin in @('dialyzer.exe','typer.exe','ct_run.exe','escript.exe','erlc.exe','werl.exe','*.pdb')) {
+            Get-ChildItem "stage/erlang-runtime/erts-$ertsVsn/bin" -Filter $unusedBin -ErrorAction SilentlyContinue | Remove-Item -Force
+          }
 
-          # Verify bundled Windows runtime boots with system Erlang stripped from PATH
-          $savedPath = $env:PATH
+          # Verify bundled Windows runtime boots strictly from staged directory with Erlang stripped from PATH & env
+          $savedEnv = @{
+            PATH = $env:PATH
+            ROOTDIR = $env:ROOTDIR
+            BINDIR = $env:BINDIR
+            ERLEXEC_DIR = $env:ERLEXEC_DIR
+            ERL_FLAGS = $env:ERL_FLAGS
+            ERL_AFLAGS = $env:ERL_AFLAGS
+            ERL_ZFLAGS = $env:ERL_ZFLAGS
+            ERL_LIBS = $env:ERL_LIBS
+          }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          foreach ($k in @('ROOTDIR','BINDIR','ERLEXEC_DIR','ERL_FLAGS','ERL_AFLAGS','ERL_ZFLAGS','ERL_LIBS')) {
+            Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+          }
           try {
             $stageAbs = (Resolve-Path stage).Path
+            $expectedRoot = (Join-Path $stageAbs "erlang-runtime") -replace '\\', '/'
             $erlExe = Join-Path $stageAbs "erlang-runtime\erts-$ertsVsn\bin\erl.exe"
             $ebins = Get-ChildItem (Join-Path $stageAbs "backend-shipment") -Directory | ForEach-Object { Join-Path $_.FullName "ebin" }
             $out = & $erlExe -pa @ebins -eval 'buenzli@@main:run(buenzli)' -noshell -extra version
             Write-Output "Zero-PATH Windows smoke output: $out"
             if ("$out" -notmatch 'buenzli') { throw "Unexpected smoke output: $out" }
 
-            $cryptoOut = & $erlExe -noshell -eval '16 = byte_size(crypto:strong_rand_bytes(16)), {ok, _} = application:ensure_all_started(ssl), io:format("crypto_ssl_ok"), halt().'
-            Write-Output "Windows Crypto/SSL smoke output: $cryptoOut"
-            if ("$cryptoOut" -notmatch 'crypto_ssl_ok') { throw "Crypto/SSL check failed: $cryptoOut" }
+            $probeOut = & $erlExe -noshell -eval '16 = byte_size(crypto:strong_rand_bytes(16)), {ok, _} = application:ensure_all_started(ssl), {ok, _} = application:ensure_all_started(inets), io:format("ROOT=~s|OK", [code:root_dir()]), halt().'
+            Write-Output "Windows relocation & crypto/ssl/inets probe: $probeOut"
+            $normalizedProbe = ("$probeOut" -replace '\\', '/').ToLowerInvariant()
+            $expectedMarker = ("ROOT=$expectedRoot|OK").ToLowerInvariant()
+            if (-not $normalizedProbe.Contains($expectedMarker)) {
+              throw "Bundled Windows ERTS did not relocate cleanly! expected=$expectedMarker actual=$normalizedProbe"
+            }
           } finally {
-            $env:PATH = $savedPath
+            foreach ($entry in $savedEnv.GetEnumerator()) {
+              if ($null -eq $entry.Value) {
+                Remove-Item "Env:$($entry.Key)" -ErrorAction SilentlyContinue
+              } else {
+                Set-Item "Env:$($entry.Key)" $entry.Value
+              }
+            }
           }
 
           Compress-Archive -Path "stage/*" -DestinationPath "dist/buenzli-desktop-$env:LABEL.zip" -Force

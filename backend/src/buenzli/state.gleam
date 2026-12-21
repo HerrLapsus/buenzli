@@ -36,6 +36,7 @@ pub type ProgressItem {
 pub type ReviewRecord {
   ReviewRecord(
     id: String,
+    repo_dir: String,
     status: ReviewLifecycle,
     base_ref: String,
     committed_only: Bool,
@@ -76,6 +77,7 @@ pub type ReviewSummary {
 
 pub type NewReviewParams {
   NewReviewParams(
+    repo_dir: String,
     base_ref: String,
     committed_only: Bool,
     bar: QualityBar,
@@ -95,6 +97,7 @@ pub type SsePayload {
 
 pub type ChatContext {
   ChatContext(
+    repo_dir: String,
     finding: Finding,
     snippet: Option(CodeSnippet),
     history: List(ChatTurn),
@@ -482,6 +485,7 @@ fn handle_message(
           let record =
             ReviewRecord(
               id: id,
+              repo_dir: params.repo_dir,
               status: Running,
               base_ref: params.base_ref,
               committed_only: params.committed_only,
@@ -718,6 +722,7 @@ fn handle_message(
               actor.send(
                 reply,
                 Ok(ChatContext(
+                  repo_dir: record.repo_dir,
                   finding: finding,
                   snippet: snippet,
                   history: history,

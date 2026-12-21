@@ -118,17 +118,32 @@ const chat_timeout_ms = 90_000
 
 const sse_heartbeat_ms = 15_000
 
+fn has_control_char(text: String) -> Bool {
+  text
+  |> string.to_utf_codepoints
+  |> list.any(fn(cp) {
+    let code = string.utf_codepoint_to_int(cp)
+    code < 32 || code == 127
+  })
+}
+
 pub fn validate_repo_dir(raw_path: String) -> Result(String, String) {
   let clean = string.trim(raw_path)
-  case clean == "" || string.contains(clean, "\u{0000}") {
-    True -> Error("Repository path cannot be empty or contain NUL bytes")
+  case clean == "" || has_control_char(clean) {
+    True ->
+      Error("Repository path cannot be empty or contain control characters")
     False ->
-      case simplifile.is_directory(clean) {
-        Ok(True) -> Ok(clean)
-        _ ->
-          Error(
-            "Repository path does not exist or is not a directory: " <> clean,
-          )
+      case filepath.is_absolute(clean) {
+        False -> Error("Repository path must be an absolute directory path")
+        True ->
+          case simplifile.is_directory(clean) {
+            Ok(True) -> Ok(clean)
+            _ ->
+              Error(
+                "Repository path does not exist or is not a directory: "
+                <> clean,
+              )
+          }
       }
   }
 }
@@ -606,16 +621,25 @@ fn handle_switch_repo(
     Ok(raw_path) ->
       case cfg.repo_validator(raw_path) {
         Error(err) -> json_error(400, err, cors_headers)
-        Ok(valid_path) -> {
-          state.set_repo_dir(store, valid_path)
-          let body =
-            json.object([
-              #("repo", json.string(repo_label(valid_path))),
-              #("repo_dir", json.string(valid_path)),
-            ])
-            |> json.to_string
-          json_ok(200, body, cors_headers)
-        }
+        Ok(valid_path) ->
+          case cfg.config_loader(valid_path) {
+            Error(err) ->
+              json_error(
+                400,
+                "Invalid repository config (.buenzli.yml): " <> err,
+                cors_headers,
+              )
+            Ok(_) -> {
+              state.set_repo_dir(store, valid_path)
+              let body =
+                json.object([
+                  #("repo", json.string(repo_label(valid_path))),
+                  #("repo_dir", json.string(valid_path)),
+                ])
+                |> json.to_string
+              json_ok(200, body, cors_headers)
+            }
+          }
       }
   }
 }
@@ -749,6 +773,7 @@ fn handle_start_review(
             state.create_review(
               store,
               NewReviewParams(
+                repo_dir: repo_dir,
                 base_ref: display_base,
                 committed_only: effective_committed,
                 bar: bar,
@@ -1103,8 +1128,7 @@ fn handle_finding_chat(
                       chat_ctx.history,
                       clean_msg,
                     )
-                  let repo_dir = active_repo_dir(cfg, store)
-                  case cfg.chat_executor(repo_dir, spec, chat_prompt) {
+                  case cfg.chat_executor(chat_ctx.repo_dir, spec, chat_prompt) {
                     Error(err) ->
                       json_error(
                         502,
@@ -1187,8 +1211,7 @@ fn handle_publish_finding(
             Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
             Ok(ctx) -> {
               let body = github.format_finding_comment(ctx.finding, ctx.snippet)
-              let repo_dir = active_repo_dir(cfg, store)
-              case cfg.pr_commenter(repo_dir, pr_target, body) {
+              case cfg.pr_commenter(ctx.repo_dir, pr_target, body) {
                 Error(err) ->
                   json_error(
                     502,

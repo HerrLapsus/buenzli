@@ -509,6 +509,18 @@ pub fn collect_shipment_ebin_dirs(shipment_dir: &Path) -> Result<Vec<PathBuf>, S
     Ok(ebins)
 }
 
+fn parse_erts_version(path: &Path) -> Vec<u32> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("erts-"))
+        .map(|v| {
+            v.split('.')
+                .map(|part| part.parse::<u32>().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn find_erts_dir(runtime_dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(runtime_dir).ok()?;
     let mut candidates: Vec<PathBuf> = entries
@@ -523,7 +535,11 @@ pub fn find_erts_dir(runtime_dir: &Path) -> Option<PathBuf> {
                 && bundled_erl_executable(p).is_file()
         })
         .collect();
-    candidates.sort();
+    candidates.sort_by(|a, b| {
+        parse_erts_version(a)
+            .cmp(&parse_erts_version(b))
+            .then_with(|| a.cmp(b))
+    });
     candidates.pop()
 }
 
@@ -547,6 +563,17 @@ fn build_bundled_erl_command(runtime_dir: &Path) -> Result<Command, String> {
     })?;
     let exe = bundled_erl_executable(&erts_dir);
     let mut cmd = Command::new(&exe);
+    // Isolate bundled ERTS from any host Erlang/RabbitMQ environment variables.
+    cmd.env_remove("ERL_FLAGS")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_ZFLAGS")
+        .env_remove("ERL_LIBS");
+    #[cfg(windows)]
+    {
+        cmd.env_remove("ROOTDIR")
+            .env_remove("BINDIR")
+            .env_remove("ERLEXEC_DIR");
+    }
     #[cfg(not(windows))]
     {
         cmd.env("ROOTDIR", runtime_dir)
@@ -765,34 +792,70 @@ mod tests {
         assert!(args.contains(&"serve".to_string()));
         assert!(args.contains(&"4800".to_string()));
 
-        // 1b. Bundled self-contained erlang-runtime alongside backend-shipment
+        // 1b. Incomplete empty erlang-runtime falls back cleanly to system `erl`
         let runtime_dir = exe_dir.join("erlang-runtime");
-        let erts_dir = runtime_dir.join("erts-15.2");
-        let erts_bin = erts_dir.join("bin");
-        std::fs::create_dir_all(&erts_bin).unwrap();
-        std::fs::write(bundled_erl_executable(&erts_dir), b"").unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let fallback_spec =
+            discover_launch_spec(Some(&exe_dir), Some(&repo), Some(&override_repo), 4800).unwrap();
+        assert_eq!(fallback_spec.mode_label(), "erlang_shipment");
+
+        // 1c. Bundled self-contained erlang-runtime (numeric ERTS version sort: 15.10 > 15.9)
+        let erts_old = runtime_dir.join("erts-15.9");
+        let erts_new = runtime_dir.join("erts-15.10");
+        std::fs::create_dir_all(erts_old.join("bin")).unwrap();
+        std::fs::create_dir_all(erts_new.join("bin")).unwrap();
+        std::fs::write(bundled_erl_executable(&erts_old), b"").unwrap();
+        std::fs::write(bundled_erl_executable(&erts_new), b"").unwrap();
         let bundled_spec =
             discover_launch_spec(Some(&exe_dir), Some(&repo), Some(&override_repo), 4800).unwrap();
         assert_eq!(bundled_spec.mode_label(), "bundled_erlang_shipment");
         let bundled_cmd = bundled_spec.build_command().unwrap();
         assert_eq!(
             bundled_cmd.get_program(),
-            bundled_erl_executable(&erts_dir).as_os_str()
+            bundled_erl_executable(&erts_new).as_os_str()
         );
+        let envs: Vec<(String, Option<String>)> = bundled_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("ERL_FLAGS".to_string(), None)));
+        assert!(envs.contains(&("ERL_LIBS".to_string(), None)));
+        #[cfg(not(windows))]
+        {
+            assert!(envs.contains(&(
+                "ROOTDIR".to_string(),
+                Some(runtime_dir.to_string_lossy().into_owned())
+            )));
+            assert!(envs.contains(&(
+                "BINDIR".to_string(),
+                Some(erts_new.join("bin").to_string_lossy().into_owned())
+            )));
+            assert!(envs.contains(&("EMU".to_string(), Some("beam".to_string()))));
+            assert!(envs.contains(&("PROGNAME".to_string(), Some("erl".to_string()))));
+        }
+        #[cfg(windows)]
+        {
+            assert!(envs.contains(&("ROOTDIR".to_string(), None)));
+            assert!(envs.contains(&("BINDIR".to_string(), None)));
+            assert!(envs.contains(&("ERLEXEC_DIR".to_string(), None)));
+        }
 
-        // 2. macOS ../Resources/backend-shipment candidate
+        // 2. macOS ../Resources/backend-shipment + ../Resources/erlang-runtime
         let mac_exe = base.join("App.app").join("Contents").join("MacOS");
-        let mac_ship = base
-            .join("App.app")
-            .join("Contents")
-            .join("Resources")
-            .join("backend-shipment");
+        let mac_resources = base.join("App.app").join("Contents").join("Resources");
+        let mac_ship = mac_resources.join("backend-shipment");
+        let mac_erts = mac_resources.join("erlang-runtime").join("erts-15.2");
         std::fs::create_dir_all(&mac_exe).unwrap();
         std::fs::create_dir_all(mac_ship.join("buenzli").join("ebin")).unwrap();
-        assert!(matches!(
-            discover_launch_spec(Some(&mac_exe), Some(&repo), None, 4800),
-            Some(BackendLaunchSpec::ErlangShipment { .. })
-        ));
+        std::fs::create_dir_all(mac_erts.join("bin")).unwrap();
+        std::fs::write(bundled_erl_executable(&mac_erts), b"").unwrap();
+        let mac_spec = discover_launch_spec(Some(&mac_exe), Some(&repo), None, 4800).unwrap();
+        assert_eq!(mac_spec.mode_label(), "bundled_erlang_shipment");
 
         // 3. Trusted exe_dir nested inside buenzli checkout (5 levels deep like target/debug)
         let ws = base.join("workspace");
