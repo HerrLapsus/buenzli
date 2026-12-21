@@ -27,12 +27,12 @@ type RawFinding {
   RawFinding(
     path: String,
     start_line: Int,
-    end_line: Int,
+    end_line: Option(Int),
     severity: String,
-    impact: String,
-    likelihood: String,
+    impact: Option(String),
+    likelihood: Option(String),
     title: String,
-    rationale: String,
+    rationale: Option(String),
     suggestion: Option(String),
   )
 }
@@ -50,27 +50,17 @@ pub fn decode_facet_output(
   raw_response: String,
   source: RunnerSource,
 ) -> Result(FacetOutput, String) {
-  case extract_json_object(raw_response) {
-    Error(err) -> Error(err)
-    Ok(json_text) ->
-      case json.parse(json_text, raw_facet_output_decoder()) {
-        Error(err) -> Error("Invalid runner JSON: " <> string.inspect(err))
-        Ok(decoded) -> {
-          case
-            list.try_map(decoded.findings, fn(raw) {
-              convert_finding(raw, source)
-            })
-          {
-            Error(err) -> Error(err)
-            Ok(findings) ->
-              Ok(FacetOutput(
-                summary: string.trim(decoded.summary),
-                findings: findings,
-                hint_answers: decoded.hint_answers,
-                takeaways: decoded.takeaways,
-              ))
+  let fenced = extract_fenced_blocks(raw_response)
+  case try_decode_candidates(fenced, source, None) {
+    Ok(out) -> Ok(out)
+    Error(fenced_err) ->
+      case extract_candidate_objects(raw_response) {
+        [] ->
+          case fenced {
+            [] -> Error("No JSON object found in runner output")
+            _ -> Error(fenced_err)
           }
-        }
+        candidates -> try_decode_candidates(candidates, source, None)
       }
   }
 }
@@ -123,17 +113,116 @@ pub fn decode_settled_ids(raw: String) -> Result(List(String), String) {
   }
 }
 
-pub fn extract_json_object(raw: String) -> Result(String, String) {
-  case find_object_start(raw) {
-    Error(Nil) -> Error("No JSON object found in runner output")
-    Ok(from_brace) -> scan_balanced_object(from_brace, 0, False, False, [])
+fn try_decode_candidates(
+  candidates: List(String),
+  source: RunnerSource,
+  first_error: Option(String),
+) -> Result(FacetOutput, String) {
+  case candidates {
+    [] ->
+      case first_error {
+        Some(err) -> Error(err)
+        None -> Error("No valid facet JSON found in runner output")
+      }
+    [candidate, ..rest] ->
+      case decode_single_json(candidate, source) {
+        Ok(out) -> Ok(out)
+        Error(err) -> {
+          let recorded = case first_error {
+            Some(_) -> first_error
+            None -> Some(err)
+          }
+          try_decode_candidates(rest, source, recorded)
+        }
+      }
   }
 }
 
-fn find_object_start(rest: String) -> Result(String, Nil) {
+fn decode_single_json(
+  json_text: String,
+  source: RunnerSource,
+) -> Result(FacetOutput, String) {
+  case json.parse(json_text, raw_facet_output_decoder()) {
+    Error(err) -> Error("Invalid runner JSON: " <> string.inspect(err))
+    Ok(decoded) ->
+      case
+        list.try_map(decoded.findings, fn(raw) { convert_finding(raw, source) })
+      {
+        Error(err) -> Error(err)
+        Ok(findings) ->
+          Ok(FacetOutput(
+            summary: string.trim(decoded.summary),
+            findings: findings,
+            hint_answers: decoded.hint_answers,
+            takeaways: decoded.takeaways,
+          ))
+      }
+  }
+}
+
+fn extract_fenced_blocks(raw: String) -> List(String) {
+  let normalized = string.replace(raw, "\r\n", "\n")
+  let lines = string.split(normalized, "\n")
+  collect_fences(lines, False, [], [])
+  |> list.reverse
+}
+
+fn collect_fences(
+  lines: List(String),
+  in_fence: Bool,
+  current: List(String),
+  acc: List(String),
+) -> List(String) {
+  case lines, in_fence {
+    [], _ -> acc
+    [line, ..rest], False -> {
+      let trimmed = string.trim(line)
+      case string.starts_with(trimmed, "```") {
+        True -> collect_fences(rest, True, [], acc)
+        False -> collect_fences(rest, False, [], acc)
+      }
+    }
+    [line, ..rest], True -> {
+      let trimmed = string.trim(line)
+      case string.starts_with(trimmed, "```") {
+        True -> {
+          let block =
+            current
+            |> list.reverse
+            |> string.join("\n")
+            |> string.trim
+          let next_acc = case string.starts_with(block, "{") {
+            True -> [block, ..acc]
+            False -> acc
+          }
+          collect_fences(rest, False, [], next_acc)
+        }
+        False -> collect_fences(rest, True, [line, ..current], acc)
+      }
+    }
+  }
+}
+
+fn extract_candidate_objects(raw: String) -> List(String) {
+  collect_objects(raw, [])
+  |> list.reverse
+}
+
+fn collect_objects(rest: String, acc: List(String)) -> List(String) {
+  case find_object_start(rest) {
+    Error(Nil) -> acc
+    Ok(#(from_brace, after_open)) ->
+      case scan_balanced_object(from_brace, 0, False, False, []) {
+        Ok(#(obj, remainder)) -> collect_objects(remainder, [obj, ..acc])
+        Error(Nil) -> collect_objects(after_open, acc)
+      }
+  }
+}
+
+fn find_object_start(rest: String) -> Result(#(String, String), Nil) {
   case string.pop_grapheme(rest) {
     Error(Nil) -> Error(Nil)
-    Ok(#("{", _)) -> Ok(rest)
+    Ok(#("{", tail)) -> Ok(#(rest, tail))
     Ok(#(_, tail)) -> find_object_start(tail)
   }
 }
@@ -144,9 +233,9 @@ fn scan_balanced_object(
   in_string: Bool,
   escaped: Bool,
   acc: List(String),
-) -> Result(String, String) {
+) -> Result(#(String, String), Nil) {
   case string.pop_grapheme(rest) {
-    Error(Nil) -> Error("Unterminated JSON object in runner output")
+    Error(Nil) -> Error(Nil)
     Ok(#(ch, tail)) ->
       case in_string, escaped, ch {
         True, True, _ ->
@@ -165,7 +254,7 @@ fn scan_balanced_object(
           let next_depth = depth - 1
           let next_acc = [ch, ..acc]
           case next_depth == 0 {
-            True -> Ok(next_acc |> list.reverse |> string.concat)
+            True -> Ok(#(next_acc |> list.reverse |> string.concat, tail))
             False ->
               scan_balanced_object(tail, next_depth, False, False, next_acc)
           }
@@ -178,11 +267,7 @@ fn scan_balanced_object(
 
 fn raw_facet_output_decoder() -> decode.Decoder(RawFacetOutput) {
   use summary <- decode.optional_field("summary", "", decode.string)
-  use findings <- decode.optional_field(
-    "findings",
-    [],
-    decode.list(raw_finding_decoder()),
-  )
+  use findings <- decode.field("findings", decode.list(raw_finding_decoder()))
   use hint_answers <- decode.optional_field(
     "hint_answers",
     [],
@@ -204,12 +289,28 @@ fn raw_facet_output_decoder() -> decode.Decoder(RawFacetOutput) {
 fn raw_finding_decoder() -> decode.Decoder(RawFinding) {
   use path <- decode.field("path", decode.string)
   use start_line <- decode.field("start_line", decode.int)
-  use end_line <- decode.optional_field("end_line", start_line, decode.int)
+  use end_line <- decode.optional_field(
+    "end_line",
+    None,
+    decode.optional(decode.int),
+  )
   use severity <- decode.field("severity", decode.string)
-  use impact <- decode.optional_field("impact", "medium", decode.string)
-  use likelihood <- decode.optional_field("likelihood", "medium", decode.string)
+  use impact <- decode.optional_field(
+    "impact",
+    None,
+    decode.optional(decode.string),
+  )
+  use likelihood <- decode.optional_field(
+    "likelihood",
+    None,
+    decode.optional(decode.string),
+  )
   use title <- decode.field("title", decode.string)
-  use rationale <- decode.optional_field("rationale", "", decode.string)
+  use rationale <- decode.optional_field(
+    "rationale",
+    None,
+    decode.optional(decode.string),
+  )
   use suggestion <- decode.optional_field(
     "suggestion",
     None,
@@ -239,20 +340,29 @@ fn convert_finding(
   source: RunnerSource,
 ) -> Result(Finding, String) {
   let clean_title = string.trim(raw.title)
-  let loc = review.normalize_location(raw.path, raw.start_line, raw.end_line)
+  let resolved_end = option.unwrap(raw.end_line, raw.start_line)
+  let loc = review.normalize_location(raw.path, raw.start_line, resolved_end)
   case loc.path == "" || clean_title == "" {
     True -> Error("Finding requires non-empty path and title")
     False ->
       case review.parse_severity(raw.severity) {
         Error(Nil) -> Error("Invalid finding severity: " <> raw.severity)
         Ok(severity) -> {
-          let impact = case review.parse_risk(raw.impact) {
-            Ok(risk) -> risk
-            Error(Nil) -> Medium
+          let impact = case raw.impact {
+            Some(val) ->
+              case review.parse_risk(val) {
+                Ok(risk) -> risk
+                Error(Nil) -> Medium
+              }
+            None -> Medium
           }
-          let likelihood = case review.parse_risk(raw.likelihood) {
-            Ok(risk) -> risk
-            Error(Nil) -> Medium
+          let likelihood = case raw.likelihood {
+            Some(val) ->
+              case review.parse_risk(val) {
+                Ok(risk) -> risk
+                Error(Nil) -> Medium
+              }
+            None -> Medium
           }
           let clean_suggestion = case raw.suggestion {
             Some(text) ->
@@ -270,7 +380,7 @@ fn convert_finding(
             impact: impact,
             likelihood: likelihood,
             title: clean_title,
-            rationale: string.trim(raw.rationale),
+            rationale: raw.rationale |> option.unwrap("") |> string.trim,
             suggestion: clean_suggestion,
             sources: [source],
             status: Open,

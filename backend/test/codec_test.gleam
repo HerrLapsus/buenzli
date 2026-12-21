@@ -4,14 +4,17 @@ import buenzli/review.{
   Blocked, Cli, CodeLocation, Critical, High, Medium, RunnerSource, Security,
   Strict,
 }
+import gleam/dynamic/decode
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
-import gleam/string
 
-pub fn decode_facet_output_handles_fenced_json_and_braces_in_strings_test() {
+pub fn decode_facet_output_handles_prose_braces_unmatched_brace_and_nulls_test() {
   let raw =
-    "Here is the review:\n```json\n"
-    <> "{\"summary\":\"Found 1 issue\",\"findings\":[{\"path\":\"src\\\\auth.gleam\",\"start_line\":12,\"end_line\":14,\"severity\":\"critical\",\"impact\":\"high\",\"title\":\"Missing auth {check}\",\"rationale\":\"Endpoint skips JWT verification\",\"suggestion\":\"verify(req)\"}],\"hint_answers\":[{\"hint\":\"Thread safe?\",\"answer\":\"Yes.\"}],\"takeaways\":[\"Auth now mandatory\"]}\n"
+    "Note: passing `{role: admin}` or unmatched `{` in prose before block.\n"
+    <> "Example snippet: {\"role\":\"admin\"}\n"
+    <> "```json\n"
+    <> "{\"summary\":\"Found 1 issue\",\"findings\":[{\"path\":\"src\\\\auth.gleam\",\"start_line\":12,\"end_line\":null,\"severity\":\"critical\",\"impact\":\"high\",\"likelihood\":null,\"title\":\"Missing auth {check}\",\"rationale\":null,\"suggestion\":\"verify(req)\"}],\"hint_answers\":[{\"hint\":\"Thread safe?\",\"answer\":\"Yes.\"}],\"takeaways\":[\"Auth now mandatory\"]}\n"
     <> "```\nDone."
   let source = RunnerSource(Cli("claude"), "sonnet", Security)
 
@@ -22,19 +25,27 @@ pub fn decode_facet_output_handles_fenced_json_and_braces_in_strings_test() {
   assert list.length(out.findings) == 1
 
   let assert [f] = out.findings
-  assert f.location == CodeLocation("src/auth.gleam", 12, 14)
+  assert f.location == CodeLocation("src/auth.gleam", 12, 12)
   assert f.severity == Critical
   assert f.impact == High
   assert f.likelihood == Medium
+  assert f.rationale == ""
   assert f.title == "Missing auth {check}"
   assert f.suggestion == Some("verify(req)")
   assert f.sources == [source]
 }
 
-pub fn decode_facet_output_rejects_malformed_or_invalid_findings_test() {
+pub fn decode_facet_output_rejects_error_payloads_and_invalid_findings_test() {
   let source = RunnerSource(Cli("codex"), "o3", Security)
   assert codec.decode_facet_output("no json here", source)
     == Error("No JSON object found in runner output")
+
+  assert case
+    codec.decode_facet_output("{\"error\":\"rate_limited\"}", source)
+  {
+    Error(_) -> True
+    Ok(_) -> False
+  }
 
   let bad_sev =
     "{\"findings\":[{\"path\":\"a.gleam\",\"start_line\":1,\"severity\":\"bogus\",\"title\":\"x\"}]}"
@@ -59,9 +70,43 @@ pub fn encode_review_json_and_settled_roundtrip_test() {
       [HintAnswer("Any leaks?", "Yes on line 5.")],
       ["Secrets must not log"],
     )
-  assert string.contains(encoded, "\"status\":\"blocked\"")
-  assert string.contains(encoded, "\"facet\":\"security\"")
-  assert string.contains(encoded, "\"snippets\"")
+
+  let summary_decoder = {
+    use bar <- decode.field("bar", decode.string)
+    use status <- decode.subfield(["verdict", "status"], decode.string)
+    use reasons <- decode.subfield(
+      ["verdict", "reasons"],
+      decode.list(decode.string),
+    )
+    use finding_titles <- decode.field(
+      "findings",
+      decode.list(decode.at(["title"], decode.string)),
+    )
+    use snippet_paths <- decode.field(
+      "snippets",
+      decode.list(decode.at(["path"], decode.string)),
+    )
+    use takeaways <- decode.field("takeaways", decode.list(decode.string))
+    decode.success(#(
+      bar,
+      status,
+      reasons,
+      finding_titles,
+      snippet_paths,
+      takeaways,
+    ))
+  }
+
+  let assert Ok(parsed) = json.parse(encoded, summary_decoder)
+  assert parsed
+    == #(
+      "strict",
+      "blocked",
+      ["[critical/security] src/a.gleam:5 - Leak"],
+      ["Leak"],
+      ["src/a.gleam"],
+      ["Secrets must not log"],
+    )
 
   let ids = ["src/a.gleam:5:security:leak", "src/b.gleam:2:sloppiness:dead"]
   let assert Ok(decoded_ids) =
