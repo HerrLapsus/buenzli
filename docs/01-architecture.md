@@ -1,35 +1,51 @@
 # buenzli — Architecture & Repo-Initialization Spec
 
-**Version:** 0.1.0 (Draft)  
+**Version:** 0.2.0 (Draft)  
 **Name:** **buenzli** (*Bünzli* — Swiss German for a stickler for rules, precision, and order)  
-**Goal:** A lean, cross-platform desktop app for fast, focused, agent-assisted code reviews across Windows, macOS, and Linux.
+**Goal:** A lean, cross-platform, agent-first code review tool (Desktop GUI + TUI + CLI) that runs parallel specialist review agents across multiple models/runners and displays only the targeted code snippets each finding references.
 
 ---
 
 ## 1. Design Goals & Platform Support
 
-- **Lean & Focused:** Inspired by [sylvra](https://github.com/mduu/sylvra), but intentionally smaller in scope—built around a crisp diff & review loop rather than recreating an IDE.
-- **Cross-Platform First:** Windows, macOS, and Linux are first-class targets from day one.
-- **Learning-Friendly Stack:** Core domain and agent orchestration are written in **Gleam (Erlang/BEAM)**, the UI in **SolidJS**, and the desktop shell in minimal **Tauri v2**.
+- **Agent-First, Not an IDE or PR Inbox:** Inspired by [sylvra](https://github.com/mduu/sylvra), but stripped down to what matters most: thorough, multi-facet agentic reviews, interactive drill-down on findings, and cross-model comparison. Full-PR diff reading stays in your IDE or GitHub; `buenzli` renders only the specific diff hunks and code snippets cited by agent findings.
+- **Cross-Platform First:** Windows, macOS, and Linux are first-class targets across Desktop, TUI, and CLI.
+- **One Gleam/OTP Brain, Thin Clients:** All review orchestration, diff-hunk extraction, finding merging, and multi-runner execution live in **Gleam (Erlang/BEAM)**. Both the **Tauri + SolidJS** desktop app and the **Rust `ratatui` TUI** are thin presentation clients over the same local loopback API.
 
-| Platform | Desktop Shell | UI | Backend |
-| :--- | :--- | :--- | :--- |
-| **Windows** | Tauri v2 (WebView2) | SolidJS | Gleam (BEAM) |
-| **macOS** | Tauri v2 (WebKit) | SolidJS | Gleam (BEAM) |
-| **Linux** | Tauri v2 (WebKitGTK) | SolidJS | Gleam (BEAM) |
+| Surface | Stack | Role |
+| :--- | :--- | :--- |
+| **Backend & Core (`backend/`)** | Gleam (Erlang/OTP) | Domain model, unified diff/hunk extraction, parallel specialist facet actors, runner adapters, merger, local HTTP/SSE API, non-interactive CLI |
+| **Desktop App (`apps/desktop/`)** | Tauri v2 + SolidJS + TypeScript | Native cross-platform window displaying findings, inline referenced hunks, model comparisons, and per-finding agent chat |
+| **TUI Client (`apps/tui/`)** | Rust (`ratatui` + `crossterm`) | Keyboard-first terminal UI over the exact same Gleam backend API (Windows, macOS, Linux) |
 
 ---
 
 ## 2. Architecture & Key Decisions
 
-### Decision 1: Three-Layer Split (`Tauri` + `SolidJS` + `Gleam/BEAM`)
+### Decision 1: Three-Layer Split (`Gleam/BEAM` Core + Thin `Tauri/SolidJS` & `ratatui` Clients)
 
-- **Decision:** Keep `apps/desktop/src-tauri` as a razor-thin OS shell, build the reactive diff UI in SolidJS (`apps/desktop`), and run all review logic, git/PR ingestion, and AI agent orchestration in Gleam on Erlang/OTP (`backend/`), exposed to the UI over a local loopback HTTP/SSE API.
+- **Decision:** Keep all review, git, forge, and agent orchestration logic in Gleam on Erlang/OTP (`backend/`), exposed over a local loopback HTTP/SSE API consumed by both `apps/desktop` (Tauri v2 + SolidJS) and `apps/tui` (Rust `ratatui`).
 - **Alternatives considered:**
-  1. **Tauri + Rust backend:** Avoids a second runtime, but removes the goal of learning Gleam and OTP concurrency.
-  2. **Electrobun + Gleam (JS target) + SolidJS:** Single runtime without BEAM, but skips Erlang/OTP actors & supervision trees.
-  3. **Pure Gleam (`Mist` + `Wisp` + `Lustre`) browser app:** Even simpler packaging, but lacks a native desktop shell and SolidJS's TS/JS diff ecosystem.
-- **Trade-offs:** Bundling a BEAM backend with Tauri requires a sidecar/release strategy in later phases (e.g., Erlang release or Burrito), in exchange for a pure Gleam/OTP backend, a fast SolidJS UI, and a minimal Rust shell.
+  1. **Tauri + Rust backend:** Avoids the BEAM runtime, but removes the goal of learning Gleam and OTP concurrency for parallel specialist agents.
+  2. **Electrobun + Gleam (JS target) + SolidJS:** Single JS runtime, but skips Erlang/OTP actors and supervision trees.
+  3. **Pure Gleam (`Mist` + `Wisp` + `Lustre`) browser app:** Simpler packaging, but gives up SolidJS's ecosystem and native desktop window ergonomics.
+- **Trade-offs:** Packaging a BEAM release alongside Tauri/TUI adds a release-bundling step in Phase 3, in exchange for a clean OTP actor model, zero duplicated logic across GUI/TUI/CLI, and razor-thin Rust/TS clients.
+
+### Decision 2: Rust (`ratatui`) for the TUI Client
+
+- **Decision:** Build the TUI-only client (`apps/tui`) in Rust using `ratatui` + `crossterm`, sharing a tiny thin HTTP/SSE client crate with `apps/desktop/src-tauri` where helpful.
+- **Alternatives considered:**
+  1. **Pure Gleam TUI on BEAM:** Keeps the whole CLI/TUI in Gleam, but BEAM raw-terminal/resize support on Windows is rougher and widget libraries are immature.
+  2. **TypeScript TUI (`Ink` / `OpenTUI`):** Shares types with SolidJS, but adds Node/Bun startup and runtime overhead for a terminal tool.
+- **Trade-offs:** Introduces UI layout code in Rust (`apps/tui`), while keeping business logic strictly in Gleam (`INV-01`) and reusing the Rust toolchain already present in CI and the Dev Container.
+
+### Decision 3: Parallel Specialist Facet Actors + All-Runner Abstraction
+
+- **Decision:** Instead of sending one monolithic prompt to a single runner, model each review facet (Security, Performance, Sloppiness, Architecture, Correctness/Concurrency, Contracts, Tests, Holistic/Description) as an independent Gleam/OTP actor executing through a pluggable runner interface that supports **both local CLI agents** (`claude`, `codex`, `gemini`, etc.) **and direct LLM HTTP APIs** (Anthropic, OpenAI, Google Gemini, OpenAI-compatible/LiteLLM/Ollama). Preserve `(runner, model, facet)` provenance on every finding so results can be compared and merged across models.
+- **Alternatives considered:**
+  1. **Single CLI runner (Claude Code only, like Sylvra):** Faster initial wiring, but locks out Codex/Gemini/direct APIs and prevents cross-provider model comparison.
+  2. **Monolithic single prompt for all facets:** Fewer tokens up front, but blurs focus, hurts depth on subtle facets (security, slop, contracts), and prevents running different models per facet.
+- **Trade-offs:** Slightly higher prompt/merge coordination overhead, mitigated by Gleam's pure deterministic merger and OTP parallel execution.
 
 ---
 
@@ -49,34 +65,37 @@ buenzli/
 ├── docs/
 │   ├── 01-architecture.md           # This document
 │   └── 02-requirements-and-backlog.md
-├── backend/                         # Gleam (BEAM) domain core, git/forge adapters, agent runner
+├── backend/                         # Gleam (BEAM) domain core, facet actors, runner adapters, HTTP/SSE API
 │   ├── gleam.toml
 │   ├── src/
 │   └── test/
 └── apps/
-    └── desktop/                     # Tauri v2 + SolidJS + TypeScript + Vite
-        ├── package.json
-        ├── src/
-        └── src-tauri/               # Razor-thin Tauri shell (window + sidecar lifecycle)
+    ├── desktop/                     # Tauri v2 + SolidJS + TypeScript + Vite GUI
+    │   ├── package.json
+    │   ├── src/
+    │   └── src-tauri/               # Razor-thin Tauri shell (window + backend lifecycle)
+    └── tui/                         # Phase 2: Rust ratatui TUI client (thin API consumer)
 ```
 
 ---
 
 ## 4. Phased Roadmap
 
-### Phase 0 — Repository & Skeleton (Current)
+### Phase 0 — Repository & Skeleton (Completed)
 - Initialize monorepo, Mode C way of working, 3-OS CI, Docker dev container, Gleam starter domain, and Tauri v2 + SolidJS shell.
 
-### Phase 1 — Local Git Diff & Gleam HTTP/SSE Backend
-- Define core diff/review types in Gleam (`ReviewTarget`, `FileDiff`, `Hunk`, `Finding`).
-- Add a local loopback Gleam HTTP server (`mist` + `wisp`) serving repo status and parsed diffs.
-- Wire SolidJS to fetch and render file trees and syntax-highlighted diffs.
+### Phase 1 — Pure Review Domain, Diff Hunk Extraction & Local Gleam Server
+- Expand Gleam pure domain types (`Facet`, `RunnerId`, `Finding` with multi-source provenance, `CodeSnippet`, `QualityBar`, `ReviewRound`).
+- Parse unified diffs in pure Gleam to extract only the targeted hunks/context snippets referenced by findings (plus `.buenzli.yml` ignore/focus filtering).
+- Expose a local loopback Gleam HTTP/SSE API (`mist` + `wisp`) + non-interactive `buenzli review` CLI output.
 
-### Phase 2 — Agentic Review Loop
-- Define a provider-agnostic agent runner interface in Gleam (starting with local CLI agents or direct LLM API calls).
-- Stream structured findings (`Severity`, file/line anchor, explanation, suggested fix) over SSE into the SolidJS diff view.
-- Support human triage actions (`accept`, `dismiss`, `note`).
+### Phase 2 — Specialist Facet Orchestrator, Multi-Runner Adapters & Thin Clients
+- Implement Gleam/OTP parallel facet orchestration (Security, Performance, Sloppiness, Architecture, Correctness/Concurrency, Contracts, Tests, Holistic/PR-description check) with repo context ingestion (`AGENTS.md`, `CLAUDE.md`, `docs/`/`specs/`).
+- Implement pluggable runners: local CLI runners (`claude`, `codex`, `gemini`) and direct LLM HTTP APIs, plus cross-model comparison & merging.
+- Build the finding-centric SolidJS view (findings list, inline referenced code hunks, model comparison, per-finding chat, copy-for-agent) and the `apps/tui` (`ratatui`) client against the same API.
+- Add reviewer hints (`--hint`), multi-round settled-finding memory, and quality bar gating.
 
-### Phase 3 — Forge Integration & Packaging
-- Add GitHub PR fetching and review-comment publishing (behind an isolated forge adapter).
-- Wire Tauri sidecar lifecycle to spawn/stop the bundled Gleam backend cleanly across Windows, macOS, and Linux.
+### Phase 3 — GitHub Integration, Basic Post-Merge Check & Packaging
+- Load GitHub PR diffs/descriptions (via `gh`/GitHub API) and publish explicitly approved findings as PR comments (private by default).
+- Add a **basic post-merge check** (merge-commit CI/workflow pass/fail status + first error excerpt on failure).
+- Bundle the Gleam backend cleanly for Windows, macOS, and Linux across Desktop and TUI.

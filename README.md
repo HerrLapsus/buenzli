@@ -3,15 +3,15 @@
 [![CI](https://github.com/HerrLapsus/buenzli/actions/workflows/ci.yml/badge.svg)](https://github.com/HerrLapsus/buenzli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**buenzli** *(Swiss German for a stickler for rules, precision, and order)* — a lean, cross-platform, agentic code review desktop app built with **Tauri v2**, **SolidJS**, and **Gleam**.
+**buenzli** *(Swiss German for a stickler for rules, precision, and order)* — a lean, cross-platform, agent-first code review workbench (Desktop GUI + TUI + CLI) built with **Gleam**, **Tauri v2 + SolidJS**, and **Rust (`ratatui`)**.
 
-Inspired by [sylvra](https://github.com/mduu/sylvra), redesigned from the ground up to run natively across **Windows, macOS, and Linux** while staying deliberately focused and bloat-free.
+Inspired by [sylvra](https://github.com/mduu/sylvra), redesigned from the ground up to run across **Windows, macOS, and Linux** and stay laser-focused on **multi-facet specialist agent reviews**, **cross-model comparison**, and **inline snippet verification**—leaving full-PR diff reading to your IDE or GitHub.
 
 ## Tech Stack
 
-- **Backend & Core Domain (`backend/`):** [Gleam](https://gleam.run/) on Erlang/OTP (BEAM) — type-safe review domain, git/PR ingestion, and concurrent AI agent orchestration.
-- **UI (`apps/desktop/`):** [SolidJS](https://www.solidjs.com/) + TypeScript + Vite — fast, fine-grained reactive diff and review interface.
-- **Desktop Shell (`apps/desktop/src-tauri/`):** [Tauri v2](https://v2.tauri.app/) — razor-thin native window and OS integration layer.
+- **Backend & Orchestrator (`backend/`):** [Gleam](https://gleam.run/) on Erlang/OTP (BEAM) — pure review domain, diff-hunk extraction, parallel specialist facet actors (Security, Performance, Slop, Architecture, Contracts, Tests), and pluggable runners (local CLIs + direct LLM APIs).
+- **Desktop GUI (`apps/desktop/`):** [Tauri v2](https://v2.tauri.app/) + [SolidJS](https://www.solidjs.com/) + TypeScript — thin native window for inspecting findings, referenced code hunks, model comparisons, and per-finding agent chat.
+- **TUI Client (`apps/tui/`, Phase 2):** Rust ([`ratatui`](https://ratatui.rs/)) — keyboard-first terminal UI over the exact same Gleam backend API.
 
 ## Documentation & Specs
 

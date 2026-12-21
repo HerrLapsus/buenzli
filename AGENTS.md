@@ -25,4 +25,4 @@ Instructions for AI coding agents working on **buenzli** with the repository own
 5. **Respect architecture invariants & verification:**
    - Follow `INV-01`–`INV-05` and scope boundaries in [docs/02-requirements-and-backlog.md](docs/02-requirements-and-backlog.md).
    - Run `make fmt-check`, `make lint`, and `make test` (locally or inside the `buenzli-dev` container) before pushing; maintain a zero-warning baseline.
-   - Keep `apps/desktop/src-tauri` razor-thin (OS/window/process shell only) and keep `backend/` pure and portable so cross-platform CI (`ubuntu`, `windows`, `macos`) stays green.
+   - Keep `apps/desktop/src-tauri` and `apps/tui` razor-thin (presentation/OS/terminal shells only) and keep `backend/` pure and portable so cross-platform CI (`ubuntu`, `windows`, `macos`) stays green.
