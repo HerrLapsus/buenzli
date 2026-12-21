@@ -17,8 +17,11 @@ import {
   fetchPostMergeCheck,
   fetchReview,
   getApiBase,
+  isTauriRuntime,
   listReviews,
   sendFindingChat,
+  setApiBase,
+  startManagedBackend,
   startReview,
   subscribeReviewEvents,
   updateFindingStatus,
@@ -48,6 +51,7 @@ export default function App() {
   const [health, setHealth] = createSignal<HealthResponse | null>(null);
   const [config, setConfig] = createSignal<ConfigResponse | null>(null);
   const [connectError, setConnectError] = createSignal<string | null>(null);
+  const [startingBackend, setStartingBackend] = createSignal(false);
   const [streamConnected, setStreamConnected] = createSignal(false);
 
   const [reviews, setReviews] = createSignal<ReviewSummary[]>([]);
@@ -150,6 +154,25 @@ export default function App() {
       setConnectError(
         err instanceof Error ? err.message : "Unable to reach buenzli backend",
       );
+    }
+  };
+
+  const handleStartLocalBackend = async () => {
+    if (startingBackend()) return;
+    setStartingBackend(true);
+    setConnectError(null);
+    try {
+      const status = await startManagedBackend();
+      if (status.api_url) {
+        setApiBase(status.api_url);
+      }
+      await refreshConnection();
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Failed to start local backend",
+      );
+    } finally {
+      setStartingBackend(false);
     }
   };
 
@@ -592,13 +615,27 @@ export default function App() {
               Or run <code>gleam run -- serve --repo .. --port 4800</code>{" "}
               inside <code>backend/</code>.
             </p>
-            <button
-              type="button"
-              class="btn btn-primary"
-              onClick={() => void refreshConnection()}
-            >
-              Retry Connection
-            </button>
+            <div class="topbar-actions">
+              <Show when={isTauriRuntime()}>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  disabled={startingBackend()}
+                  onClick={() => void handleStartLocalBackend()}
+                >
+                  {startingBackend()
+                    ? "Starting Backend…"
+                    : "Start Local Backend"}
+                </button>
+              </Show>
+              <button
+                type="button"
+                class={isTauriRuntime() ? "btn btn-secondary" : "btn btn-primary"}
+                onClick={() => void refreshConnection()}
+              >
+                Retry Connection
+              </button>
+            </div>
           </section>
         )}
       </Show>
