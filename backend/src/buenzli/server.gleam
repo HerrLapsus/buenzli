@@ -2,18 +2,16 @@ import buenzli/codec
 import buenzli/config.{type Config}
 import buenzli/diff.{type FileDiff}
 import buenzli/git
-import buenzli/orchestrator.{type Executor, OrchestratorConfig}
+import buenzli/orchestrator.{OrchestratorConfig}
 import buenzli/prompt.{type ContextDoc, PromptInput}
 import buenzli/render
-import buenzli/review.{
-  type Facet, type QualityBar, type RunnerSource, Holistic, Security,
-}
-import buenzli/runner.{type RunnerSpec, ClaudeCli}
+import buenzli/review.{type Facet, type QualityBar, type RunnerSource, Holistic}
+import buenzli/runner.{type RunnerCatalogEntry, type RunnerSpec, ClaudeCli}
 import buenzli/state.{
-  type ReviewRecord, type SsePayload, type Store, LimitReached, NewReviewParams,
-  NotFound, SseClosed, SseEvent, SseHeartbeat,
+  type ReviewRecord, type SsePayload, type Store, NewReviewParams, NotFound,
+  SseClosed, SseEvent, SseHeartbeat, SseSnapshot, SubscribeNotFound,
+  TooManyConcurrentReviews, TooManySubscribers,
 }
-import envoy
 import filepath
 import gleam/bit_array
 import gleam/bytes_tree
@@ -31,6 +29,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/string
 import gleam/string_tree
+import gleam/uri
 import mist.{type Connection, type ResponseData}
 
 pub type ServerConfig {
@@ -41,7 +40,8 @@ pub type ServerConfig {
     diff_loader: fn(String, String, Bool) -> Result(String, String),
     config_loader: fn(String) -> Result(Config, String),
     context_loader: fn(String) -> List(ContextDoc),
-    executor: Executor,
+    catalog_loader: fn() -> List(RunnerCatalogEntry),
+    executor: fn(RunnerSpec, Facet, String, Int) -> Result(String, String),
     chat_executor: fn(RunnerSpec, String) -> Result(String, String),
   )
 }
@@ -50,8 +50,8 @@ pub type ApiRequest {
   ApiRequest(
     method: Method,
     segments: List(String),
-    host: Option(String),
-    origin: Option(String),
+    hosts: List(String),
+    origins: List(String),
     body: String,
   )
 }
@@ -87,6 +87,8 @@ type SseActorState {
 
 const max_request_body_bytes = 262_144
 
+const body_stream_chunk_bytes = 16_384
+
 const default_diff_budget_bytes = 18_000
 
 const default_context_budget_bytes = 6000
@@ -117,8 +119,13 @@ pub fn default_config(
     diff_loader: git.load_diff,
     config_loader: git.load_repo_config,
     context_loader: git.load_context_docs,
-    executor: fn(spec, facet, prompt_text) {
-      runner.execute(spec, facet, prompt_text, repo_dir, default_timeout_ms)
+    catalog_loader: runner.catalog,
+    executor: fn(spec, facet, prompt_text, timeout_ms) {
+      let inner_timeout = case timeout_ms > 1500 {
+        True -> timeout_ms - 500
+        False -> timeout_ms
+      }
+      runner.execute(spec, facet, prompt_text, repo_dir, inner_timeout)
     },
     chat_executor: fn(spec, prompt_text) {
       runner.execute(spec, Holistic, prompt_text, repo_dir, chat_timeout_ms)
@@ -140,6 +147,7 @@ pub fn serve_forever(repo_dir: String, port: Int, version: String) -> Int {
         mist.new(fn(req) { handle_mist_request(cfg, store, req) })
         |> mist.bind("127.0.0.1")
         |> mist.port(port)
+        |> mist.after_start(fn(_, _, _) { Nil })
         |> mist.start
       case mist_result {
         Error(err) -> {
@@ -195,40 +203,49 @@ pub fn handle_api_request(
   store: Store,
   req: ApiRequest,
 ) -> ApiResponse {
-  case validate_security_headers(req.host, req.origin, cfg.port) {
+  case validate_security_headers(req.hosts, req.origins, cfg.port) {
     Error(resp) -> resp
     Ok(cors_headers) ->
-      case req.method, req.segments {
-        Options, ["api", ..] ->
-          ApiResponse(status: 204, headers: cors_headers, body: "")
-        Get, ["api", "health"] -> handle_health(cfg, cors_headers)
-        Get, ["api", "config"] -> handle_config(cfg, cors_headers)
-        Get, ["api", "reviews"] -> handle_list_reviews(store, cors_headers)
-        Post, ["api", "reviews"] ->
-          handle_start_review(cfg, store, req.body, cors_headers)
-        Get, ["api", "reviews", review_id] ->
-          handle_get_review(store, review_id, cors_headers)
-        Get, ["api", "reviews", review_id, "settled"] ->
-          handle_get_settled(store, review_id, cors_headers)
-        Post, ["api", "reviews", review_id, "findings", finding_id, "status"] ->
-          handle_update_status(
-            store,
-            review_id,
-            finding_id,
-            req.body,
-            cors_headers,
-          )
-        Post, ["api", "reviews", review_id, "findings", finding_id, "chat"] ->
-          handle_finding_chat(
+      case decode_segments(req.segments) {
+        Error(msg) -> json_error(400, msg, cors_headers)
+        Ok(decoded_segments) ->
+          route_api_request(
             cfg,
             store,
-            review_id,
-            finding_id,
+            req.method,
+            decoded_segments,
             req.body,
             cors_headers,
           )
-        _, _ -> json_error(404, "Endpoint not found", cors_headers)
       }
+  }
+}
+
+fn route_api_request(
+  cfg: ServerConfig,
+  store: Store,
+  method: Method,
+  segments: List(String),
+  body: String,
+  cors_headers: List(#(String, String)),
+) -> ApiResponse {
+  case method, segments {
+    Options, ["api", ..] ->
+      ApiResponse(status: 204, headers: cors_headers, body: "")
+    Get, ["api", "health"] -> handle_health(cfg, cors_headers)
+    Get, ["api", "config"] -> handle_config(cfg, cors_headers)
+    Get, ["api", "reviews"] -> handle_list_reviews(store, cors_headers)
+    Post, ["api", "reviews"] ->
+      handle_start_review(cfg, store, body, cors_headers)
+    Get, ["api", "reviews", review_id] ->
+      handle_get_review(store, review_id, cors_headers)
+    Get, ["api", "reviews", review_id, "settled"] ->
+      handle_get_settled(store, review_id, cors_headers)
+    Post, ["api", "reviews", review_id, "findings", finding_id, "status"] ->
+      handle_update_status(store, review_id, finding_id, body, cors_headers)
+    Post, ["api", "reviews", review_id, "findings", finding_id, "chat"] ->
+      handle_finding_chat(cfg, store, review_id, finding_id, body, cors_headers)
+    _, _ -> json_error(404, "Endpoint not found", cors_headers)
   }
 }
 
@@ -237,132 +254,142 @@ fn handle_mist_request(
   store: Store,
   req: Request(Connection),
 ) -> Response(ResponseData) {
-  let host = header_opt(req, "host")
-  let origin = header_opt(req, "origin")
-  let segments = request.path_segments(req)
+  let hosts = collect_headers(req, "host")
+  let origins = collect_headers(req, "origin")
+  let raw_segments = request.path_segments(req)
 
-  case req.method, segments {
-    Get, ["api", "reviews", review_id, "events"] ->
-      handle_sse_stream(cfg, store, req, review_id, host, origin)
-    _, _ -> {
-      let body_res = case req.method {
-        Post -> read_utf8_body(req)
-        _ -> Ok("")
+  case validate_security_headers(hosts, origins, cfg.port) {
+    Error(err_resp) -> to_mist_response(err_resp)
+    Ok(cors_headers) ->
+      case decode_segments(raw_segments) {
+        Error(msg) -> to_mist_response(json_error(400, msg, cors_headers))
+        Ok(segments) ->
+          case req.method, segments {
+            Get, ["api", "reviews", review_id, "events"] ->
+              handle_sse_stream(store, req, review_id, cors_headers)
+            _, _ -> {
+              let body_res = case req.method {
+                Post -> read_utf8_body_bounded(req, cors_headers)
+                _ -> Ok("")
+              }
+              let api_resp = case body_res {
+                Error(err_resp) -> err_resp
+                Ok(body_str) ->
+                  route_api_request(
+                    cfg,
+                    store,
+                    req.method,
+                    segments,
+                    body_str,
+                    cors_headers,
+                  )
+              }
+              to_mist_response(api_resp)
+            }
+          }
       }
-      let api_resp = case body_res {
-        Error(err_resp) -> err_resp
-        Ok(body_str) ->
-          handle_api_request(
-            cfg,
-            store,
-            ApiRequest(
-              method: req.method,
-              segments: segments,
-              host: host,
-              origin: origin,
-              body: body_str,
-            ),
-          )
-      }
-      to_mist_response(api_resp)
-    }
   }
 }
 
 fn handle_sse_stream(
-  cfg: ServerConfig,
   store: Store,
   req: Request(Connection),
   review_id: String,
-  host: Option(String),
-  origin: Option(String),
+  cors_headers: List(#(String, String)),
 ) -> Response(ResponseData) {
-  case validate_security_headers(host, origin, cfg.port) {
-    Error(err_resp) -> to_mist_response(err_resp)
-    Ok(cors_headers) ->
-      case state.get_review(store, review_id) {
-        Error(NotFound(msg)) ->
-          to_mist_response(json_error(404, msg, cors_headers))
-        Error(LimitReached(msg)) ->
-          to_mist_response(json_error(429, msg, cors_headers))
-        Ok(_) -> {
-          let initial_resp =
-            list.fold(cors_headers, response.new(200), fn(r, h) {
-              response.set_header(r, h.0, h.1)
-            })
-            |> response.set_header("x-accel-buffering", "no")
-          mist.server_sent_events(
-            request: req,
-            initial_response: initial_resp,
-            init: fn(subj) {
-              case state.subscribe(store, review_id, subj) {
-                Ok(#(sub_id, snapshot)) -> {
-                  let snap_json =
-                    snapshot |> state.encode_review_record |> json.to_string
-                  process.send(subj, SseEvent("snapshot", snap_json))
-                  let _ =
-                    process.send_after(subj, sse_heartbeat_ms, SseHeartbeat)
-                  SseActorState(
-                    store: store,
-                    review_id: review_id,
-                    sub_id: Some(sub_id),
-                    self: subj,
-                  )
-                }
-                Error(_) -> {
-                  process.send(subj, SseClosed)
-                  SseActorState(
-                    store: store,
-                    review_id: review_id,
-                    sub_id: None,
-                    self: subj,
-                  )
-                }
-              }
-            },
-            loop: fn(sse_state, payload, conn) {
-              case payload {
-                SseClosed -> {
+  case state.check_subscribable(store, review_id) {
+    Error(SubscribeNotFound(msg)) ->
+      to_mist_response(json_error(404, msg, cors_headers))
+    Error(TooManySubscribers(msg)) ->
+      to_mist_response(json_error(429, msg, cors_headers))
+    Ok(Nil) -> {
+      let initial_resp =
+        list.fold(cors_headers, response.new(200), fn(r, h) {
+          response.set_header(r, h.0, h.1)
+        })
+        |> response.set_header("x-accel-buffering", "no")
+      mist.server_sent_events(
+        request: req,
+        initial_response: initial_resp,
+        init: fn(subj) {
+          case state.subscribe(store, review_id, subj) {
+            Ok(sub_id) -> {
+              let _ = process.send_after(subj, sse_heartbeat_ms, SseHeartbeat)
+              SseActorState(
+                store: store,
+                review_id: review_id,
+                sub_id: Some(sub_id),
+                self: subj,
+              )
+            }
+            Error(_) -> {
+              // Defer closing briefly so mist completes controlling_process handoff cleanly.
+              let _ = process.send_after(subj, 50, SseClosed)
+              SseActorState(
+                store: store,
+                review_id: review_id,
+                sub_id: None,
+                self: subj,
+              )
+            }
+          }
+        },
+        loop: fn(sse_state, payload, conn) {
+          case payload {
+            SseClosed -> {
+              cleanup_sub(sse_state)
+              actor.stop()
+            }
+            SseSnapshot(record) -> {
+              let snap_json =
+                record |> state.encode_review_record |> json.to_string
+              let ev =
+                mist.event(string_tree.from_string(snap_json))
+                |> mist.event_name("snapshot")
+              case mist.send_event(conn, ev) {
+                Ok(Nil) -> actor.continue(sse_state)
+                Error(Nil) -> {
                   cleanup_sub(sse_state)
                   actor.stop()
                 }
-                SseHeartbeat -> {
-                  let ev =
-                    mist.event(string_tree.from_string("{}"))
-                    |> mist.event_name("heartbeat")
-                  case mist.send_event(conn, ev) {
-                    Ok(Nil) -> {
-                      let _ =
-                        process.send_after(
-                          sse_state.self,
-                          sse_heartbeat_ms,
-                          SseHeartbeat,
-                        )
-                      actor.continue(sse_state)
-                    }
-                    Error(Nil) -> {
-                      cleanup_sub(sse_state)
-                      actor.stop()
-                    }
-                  }
+              }
+            }
+            SseHeartbeat -> {
+              let ev =
+                mist.event(string_tree.from_string("{}"))
+                |> mist.event_name("heartbeat")
+              case mist.send_event(conn, ev) {
+                Ok(Nil) -> {
+                  let _ =
+                    process.send_after(
+                      sse_state.self,
+                      sse_heartbeat_ms,
+                      SseHeartbeat,
+                    )
+                  actor.continue(sse_state)
                 }
-                SseEvent(name, data) -> {
-                  let ev =
-                    mist.event(string_tree.from_string(data))
-                    |> mist.event_name(name)
-                  case mist.send_event(conn, ev) {
-                    Ok(Nil) -> actor.continue(sse_state)
-                    Error(Nil) -> {
-                      cleanup_sub(sse_state)
-                      actor.stop()
-                    }
-                  }
+                Error(Nil) -> {
+                  cleanup_sub(sse_state)
+                  actor.stop()
                 }
               }
-            },
-          )
-        }
-      }
+            }
+            SseEvent(name, data) -> {
+              let ev =
+                mist.event(string_tree.from_string(data))
+                |> mist.event_name(name)
+              case mist.send_event(conn, ev) {
+                Ok(Nil) -> actor.continue(sse_state)
+                Error(Nil) -> {
+                  cleanup_sub(sse_state)
+                  actor.stop()
+                }
+              }
+            }
+          }
+        },
+      )
+    }
   }
 }
 
@@ -374,41 +401,104 @@ fn cleanup_sub(sse_state: SseActorState) -> Nil {
   }
 }
 
-fn read_utf8_body(req: Request(Connection)) -> Result(String, ApiResponse) {
-  case mist.read_body(req, max_request_body_bytes) {
-    Error(mist.ExcessBody) ->
-      Error(json_error(413, "Request body exceeds 256 KB limit", []))
-    Error(mist.MalformedBody) ->
-      Error(json_error(400, "Malformed HTTP request body", []))
-    Ok(with_body) ->
-      case bit_array.byte_size(with_body.body) > max_request_body_bytes {
-        True -> Error(json_error(413, "Request body exceeds 256 KB limit", []))
-        False ->
-          case bit_array.to_string(with_body.body) {
-            Ok(text) -> Ok(text)
-            Error(Nil) ->
-              Error(json_error(400, "Request body must be valid UTF-8", []))
+fn read_utf8_body_bounded(
+  req: Request(Connection),
+  cors_headers: List(#(String, String)),
+) -> Result(String, ApiResponse) {
+  let declared_excess = case request.get_header(req, "content-length") {
+    Ok(raw_len) ->
+      case int.parse(string.trim(raw_len)) {
+        Ok(n) if n > max_request_body_bytes -> True
+        _ -> False
+      }
+    Error(Nil) -> False
+  }
+  case declared_excess {
+    True ->
+      Error(json_error(413, "Request body exceeds 256 KB limit", cors_headers))
+    False ->
+      case mist.stream(req) {
+        Error(mist.ExcessBody) ->
+          Error(json_error(
+            413,
+            "Request body exceeds 256 KB limit",
+            cors_headers,
+          ))
+        Error(mist.MalformedBody) ->
+          Error(json_error(400, "Malformed HTTP request body", cors_headers))
+        Ok(consume) ->
+          case read_chunks_bounded(consume, 0, bytes_tree.new(), cors_headers) {
+            Error(err_resp) -> Error(err_resp)
+            Ok(body_bits) ->
+              case bit_array.to_string(body_bits) {
+                Ok(text) -> Ok(text)
+                Error(Nil) ->
+                  Error(json_error(
+                    400,
+                    "Request body must be valid UTF-8",
+                    cors_headers,
+                  ))
+              }
           }
       }
   }
 }
 
+fn read_chunks_bounded(
+  consume: fn(Int) -> Result(mist.Chunk, mist.ReadError),
+  total_bytes: Int,
+  acc: bytes_tree.BytesTree,
+  cors_headers: List(#(String, String)),
+) -> Result(BitArray, ApiResponse) {
+  case consume(body_stream_chunk_bytes) {
+    Error(mist.ExcessBody) ->
+      Error(json_error(413, "Request body exceeds 256 KB limit", cors_headers))
+    Error(mist.MalformedBody) ->
+      Error(json_error(400, "Malformed HTTP request body", cors_headers))
+    Ok(mist.Done) -> Ok(bytes_tree.to_bit_array(acc))
+    Ok(mist.Chunk(data, next_consume)) -> {
+      let next_total = total_bytes + bit_array.byte_size(data)
+      case next_total > max_request_body_bytes {
+        True ->
+          Error(json_error(
+            413,
+            "Request body exceeds 256 KB limit",
+            cors_headers,
+          ))
+        False ->
+          read_chunks_bounded(
+            next_consume,
+            next_total,
+            bytes_tree.append(acc, data),
+            cors_headers,
+          )
+      }
+    }
+  }
+}
+
 fn validate_security_headers(
-  host: Option(String),
-  origin: Option(String),
+  hosts: List(String),
+  origins: List(String),
   port: Int,
 ) -> Result(List(#(String, String)), ApiResponse) {
-  let host_ok = case host {
-    None -> True
-    Some(h) -> is_allowed_host(h, port)
+  let host_ok = case hosts {
+    [single_host] -> is_allowed_host(single_host, port)
+    _ -> False
   }
   case host_ok {
     False ->
-      Error(json_error(403, "Forbidden Host header (loopback access only)", []))
+      Error(
+        json_error(
+          403,
+          "Forbidden or missing Host header (loopback access only)",
+          [],
+        ),
+      )
     True ->
-      case origin {
-        None -> Ok([])
-        Some(orig) ->
+      case origins {
+        [] -> Ok([])
+        [orig] ->
           case is_allowed_origin(orig, port) {
             False -> Error(json_error(403, "Forbidden Origin header", []))
             True ->
@@ -419,8 +509,18 @@ fn validate_security_headers(
                 #("vary", "Origin"),
               ])
           }
+        _ -> Error(json_error(403, "Duplicate Origin header", []))
       }
   }
+}
+
+fn decode_segments(raw_segments: List(String)) -> Result(List(String), String) {
+  list.try_map(raw_segments, fn(seg) {
+    case uri.percent_decode(seg) {
+      Ok(decoded) -> Ok(decoded)
+      Error(Nil) -> Error("Invalid percent-encoding in URL path")
+    }
+  })
 }
 
 fn handle_health(
@@ -446,35 +546,7 @@ fn handle_config(
       json_error(500, "Failed to load repo config: " <> err, cors_headers)
     Ok(repo_cfg) -> {
       let all_facets = review.all_facets()
-      let runners_catalog = [
-        runner_catalog_entry("claude", "cli", None, True),
-        runner_catalog_entry("codex", "cli", None, True),
-        runner_catalog_entry("gemini-cli", "cli", None, True),
-        runner_catalog_entry(
-          "anthropic:claude-sonnet-4-20250514",
-          "http_api",
-          Some("ANTHROPIC_API_KEY"),
-          has_env("ANTHROPIC_API_KEY"),
-        ),
-        runner_catalog_entry(
-          "openai:gpt-4.1",
-          "http_api",
-          Some("OPENAI_API_KEY"),
-          has_env("OPENAI_API_KEY"),
-        ),
-        runner_catalog_entry(
-          "gemini:gemini-2.5-pro",
-          "http_api",
-          Some("GEMINI_API_KEY"),
-          has_env("GEMINI_API_KEY"),
-        ),
-        runner_catalog_entry(
-          "openai-compat:qwen2.5-coder",
-          "http_api",
-          Some("BUENZLI_OPENAI_API_KEY"),
-          True,
-        ),
-      ]
+      let runners_catalog = cfg.catalog_loader()
       let body =
         json.object([
           #("repo", json.string(repo_label(cfg.repo_dir))),
@@ -496,7 +568,7 @@ fn handle_config(
             "quality_bars",
             json.array(["lenient", "standard", "strict"], json.string),
           ),
-          #("runners", json.array(runners_catalog, fn(x) { x })),
+          #("runners", json.array(runners_catalog, encode_catalog_entry)),
         ])
         |> json.to_string
       json_ok(200, body, cors_headers)
@@ -508,10 +580,10 @@ fn handle_list_reviews(
   store: Store,
   cors_headers: List(#(String, String)),
 ) -> ApiResponse {
-  let reviews = state.list_reviews(store)
+  let summaries = state.list_reviews(store)
   let body =
     json.object([
-      #("reviews", json.array(reviews, state.encode_review_summary)),
+      #("reviews", json.array(summaries, state.encode_review_summary)),
     ])
     |> json.to_string
   json_ok(200, body, cors_headers)
@@ -524,7 +596,6 @@ fn handle_get_review(
 ) -> ApiResponse {
   case state.get_review(store, review_id) {
     Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
-    Error(LimitReached(msg)) -> json_error(429, msg, cors_headers)
     Ok(record) ->
       json_ok(
         200,
@@ -541,7 +612,6 @@ fn handle_get_settled(
 ) -> ApiResponse {
   case state.get_review(store, review_id) {
     Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
-    Error(LimitReached(msg)) -> json_error(429, msg, cors_headers)
     Ok(record) ->
       json_ok(
         200,
@@ -584,8 +654,8 @@ fn handle_start_review(
           concurrency,
           timeout_ms,
         )) -> {
-          let runner_labels = list.map(runners, format_runner_spec)
-          let record =
+          let runner_labels = list.map(runners, runner.format_spec)
+          case
             state.create_review(
               store,
               NewReviewParams(
@@ -598,29 +668,36 @@ fn handle_start_review(
                 files_changed: list.length(files),
               ),
             )
-          let _pid =
-            process.spawn_unlinked(fn() {
-              run_background_review(
-                cfg,
-                store,
-                record,
-                repo_cfg,
-                files,
-                facets,
-                runners,
-                all_hints,
-                input.settled_ids,
-                diff_budget,
-                ctx_budget,
-                concurrency,
-                timeout_ms,
+          {
+            Error(TooManyConcurrentReviews(msg)) ->
+              json_error(429, msg, cors_headers)
+            Ok(record) -> {
+              let worker_pid =
+                process.spawn_unlinked(fn() {
+                  run_background_review(
+                    cfg,
+                    store,
+                    record,
+                    repo_cfg,
+                    files,
+                    facets,
+                    runners,
+                    all_hints,
+                    input.settled_ids,
+                    diff_budget,
+                    ctx_budget,
+                    concurrency,
+                    timeout_ms,
+                  )
+                })
+              state.attach_worker(store, record.id, worker_pid)
+              json_ok(
+                202,
+                record |> state.encode_review_record |> json.to_string,
+                cors_headers,
               )
-            })
-          json_ok(
-            202,
-            record |> state.encode_review_record |> json.to_string,
-            cors_headers,
-          )
+            }
+          }
         }
       }
   }
@@ -767,7 +844,9 @@ fn run_background_review(
               context_budget_bytes: context_budget_bytes,
             ))
           },
-          cfg.executor,
+          fn(spec, facet, prompt_text) {
+            cfg.executor(spec, facet, prompt_text, timeout_ms)
+          },
           fn(event) { state.record_progress(store, record.id, event) },
         )
       let snippets = render.index_snippets(result.findings, files, 3)
@@ -809,7 +888,6 @@ fn handle_update_status(
             state.update_finding_status(store, review_id, finding_id, status)
           {
             Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
-            Error(LimitReached(msg)) -> json_error(429, msg, cors_headers)
             Ok(#(finding, verdict, failures)) -> {
               let body =
                 json.object([
@@ -855,7 +933,6 @@ fn handle_finding_chat(
         False ->
           case state.get_chat_context(store, review_id, finding_id) {
             Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
-            Error(LimitReached(msg)) -> json_error(429, msg, cors_headers)
             Ok(chat_ctx) ->
               case
                 resolve_chat_runner(
@@ -896,14 +973,12 @@ fn handle_finding_chat(
                       {
                         Error(NotFound(msg)) ->
                           json_error(404, msg, cors_headers)
-                        Error(LimitReached(msg)) ->
-                          json_error(429, msg, cors_headers)
                         Ok(messages) -> {
                           let body =
                             json.object([
                               #("review_id", json.string(review_id)),
                               #("finding_id", json.string(finding_id)),
-                              #("runner", json.string(format_runner_spec(spec))),
+                              #("runner", json.string(runner.format_spec(spec))),
                               #("reply", json.string(clean_reply)),
                               #(
                                 "messages",
@@ -1071,49 +1146,48 @@ fn parse_optional_runners(
   }
 }
 
-fn runner_catalog_entry(
-  spec: String,
-  kind: String,
-  env_var: Option(String),
-  configured: Bool,
-) -> json.Json {
+fn encode_catalog_entry(entry: RunnerCatalogEntry) -> json.Json {
   json.object([
-    #("spec", json.string(spec)),
-    #("kind", json.string(kind)),
-    #("env_var", json.nullable(env_var, json.string)),
-    #("configured", json.bool(configured)),
+    #("spec", json.string(entry.spec)),
+    #("kind", json.string(entry.kind)),
+    #("env_var", json.nullable(entry.env_var, json.string)),
+    #("configured", json.bool(entry.configured)),
   ])
 }
 
-fn has_env(name: String) -> Bool {
-  case envoy.get(name) {
-    Ok(val) -> string.trim(val) != ""
-    Error(Nil) -> False
-  }
-}
-
-fn format_runner_spec(spec: RunnerSpec) -> String {
-  let src = runner.to_source(spec, Security)
-  let name = case src.kind {
-    review.Cli(n) -> n
-    review.HttpApi(p) -> p
-  }
-  name <> ":" <> src.model
-}
-
-fn repo_label(repo_dir: String) -> String {
-  let clean = string.trim(repo_dir)
+pub fn repo_label(repo_dir: String) -> String {
+  let clean =
+    repo_dir
+    |> string.trim
+    |> string.replace("\\", "/")
+    |> strip_trailing_separators
   case filepath.base_name(clean) {
     "" | "." | ".." -> clean
     name -> name
   }
 }
 
-fn header_opt(req: Request(a), key: String) -> Option(String) {
-  case request.get_header(req, key) {
-    Ok(val) -> Some(val)
-    Error(Nil) -> None
+fn strip_trailing_separators(path: String) -> String {
+  case string.ends_with(path, "/") {
+    False -> path
+    True -> {
+      let shortened = string.drop_end(path, 1)
+      case shortened == "" || string.ends_with(shortened, ":") {
+        True -> path
+        False -> strip_trailing_separators(shortened)
+      }
+    }
   }
+}
+
+fn collect_headers(req: Request(a), target_key: String) -> List(String) {
+  let lower_target = string.lowercase(target_key)
+  list.filter_map(req.headers, fn(header) {
+    case string.lowercase(header.0) == lower_target {
+      True -> Ok(header.1)
+      False -> Error(Nil)
+    }
+  })
 }
 
 fn to_mist_response(api_resp: ApiResponse) -> Response(ResponseData) {

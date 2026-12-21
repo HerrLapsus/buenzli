@@ -1,6 +1,6 @@
 # buenzli — Living Codebase Guide
 
-> **Last Updated:** Phase 1 Complete (Dogfoodable `buenzli review` CLI)  
+> **Last Updated:** Phase 2 Backend Complete (`buenzli serve` Loopback HTTP + SSE API)  
 > **Purpose:** Single-stop map of how `buenzli` works—updated at the end of every milestone so the owner can inspect any subsystem without gating every PR.
 
 ---
@@ -20,7 +20,7 @@
 | `backend/src/buenzli/orchestrator.gleam` | Gleam | Isolated BEAM/OTP sliding-window parallel facet pool with crash/timeout isolation and multi-model merging | **Phase 1 Done** |
 | `backend/src/buenzli/git.gleam` | Gleam | Isolated `git merge-base` + `git diff --no-ext-diff --no-textconv`, symlink-safe bounded `.buenzli.yml` & `AGENTS.md`/`CLAUDE.md`/`docs/*.md` loader | **Phase 1 Done** |
 | `backend/src/buenzli/render.gleam` | Gleam | Pure Markdown renderer (verdict, provenance, inline referenced code hunks, hint answers, takeaways, failures) + dry-run summary | **Phase 1 Done** |
-| `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` flag parser & end-to-end execution pipeline (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`) | **Phase 1 Done** |
+| `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` & `buenzli serve` flag parser and execution pipelines (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`, `--port`) | **Phase 2 Done** |
 | `backend/src/buenzli/state.gleam` | Gleam | Bounded OTP review state & monitored SSE pub-sub actor (findings, status updates, per-finding chat history) | **Phase 2 Done** |
 | `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, DNS-rebinding & Origin guards, `buenzli serve`) | **Phase 2 Done** |
 | `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop UI (filters, inline hunks, model comparison, chat) | Skeleton (Phase 2) |
@@ -29,21 +29,22 @@
 
 ---
 
-## 2. End-to-End Data Flow (Phase 1 Active)
+## 2. End-to-End Data Flow (Phase 2 Backend Active)
 
 ```mermaid
 flowchart LR
-  CLI["buenzli review CLI (cli.gleam)"] --> Git["git.gleam (git diff + .buenzli.yml + AGENTS.md)"]
+  CLI["buenzli review / serve (cli.gleam)"] --> Git["git.gleam (git diff + .buenzli.yml + AGENTS.md)"]
   Git --> Diff["diff.gleam + config.gleam (Pure Hunk & Glob Filter)"]
-  Diff --> Prompt["prompt.gleam (8 Facet Prompts + Neutralized Fences)"]
+  Diff --> Prompt["prompt.gleam (8 Facet + Finding Chat Prompts)"]
   Prompt --> Orch["orchestrator.gleam (Isolated BEAM/OTP Sliding Pool)"]
   Orch -->|"Parallel (Runner, Facet)"| Run["runner.gleam (ToS-Compliant CLIs & HTTPS APIs)"]
   Run --> Codec["codec.gleam (Fenced-First Strict JSON Decoder)"]
   Codec --> Merge["review.gleam (O(k log k) Cluster Merger & Bar)"]
   Merge --> Out["render.gleam (Markdown + Inline Hunks) / --json"]
-  Merge -. "Phase 2" .-> API["server.gleam (Loopback HTTP + SSE)"]
-  API -. "Phase 2" .-> GUI["apps/desktop (Tauri v2 + SolidJS)"]
-  API -. "Phase 2" .-> TUI["apps/tui (Rust ratatui)"]
+  Merge --> State["state.gleam (Bounded OTP Store + Monitored SSE PubSub)"]
+  State --> API["server.gleam (Loopback mist HTTP + SSE)"]
+  API -. "Next" .-> GUI["apps/desktop (Tauri v2 + SolidJS)"]
+  API -. "Next" .-> TUI["apps/tui (Rust ratatui)"]
 ```
 
 ---

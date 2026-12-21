@@ -182,7 +182,7 @@ fn execute_review(opts: ReviewOptions) -> Int {
       case opts.dry_run {
         True -> {
           let context_docs = git.load_context_docs(opts.repo_dir)
-          let runner_labels = list.map(opts.runners, format_runner_spec)
+          let runner_labels = list.map(opts.runners, runner.format_spec)
           let ctx_paths = list.map(context_docs, fn(d) { d.path })
           io.println(render.render_dry_run(
             opts.base_ref,
@@ -517,13 +517,4 @@ fn parse_positive_int(flag: String, raw: String) -> Result(Int, String) {
     Ok(n) if n > 0 -> Ok(n)
     _ -> Error(flag <> " must be a positive integer, got: " <> raw)
   }
-}
-
-fn format_runner_spec(spec: RunnerSpec) -> String {
-  let src = runner.to_source(spec, review.Security)
-  let name = case src.kind {
-    review.Cli(n) -> n
-    review.HttpApi(p) -> p
-  }
-  name <> ":" <> src.model
 }

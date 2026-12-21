@@ -9,6 +9,7 @@ import buenzli/review.{
   type RunnerSource, Dismissed, Fixed,
 }
 import buenzli/runner.{type RunnerSpec}
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Monitor, type Pid, type Subject}
 import gleam/int
@@ -56,6 +57,23 @@ pub type ReviewRecord {
   )
 }
 
+pub type ReviewSummary {
+  ReviewSummary(
+    id: String,
+    status: ReviewLifecycle,
+    base_ref: String,
+    bar: QualityBar,
+    verdict: BarVerdict,
+    files_changed: Int,
+    finding_count: Int,
+    failure_count: Int,
+    completed_tasks: Int,
+    total_tasks: Int,
+    runner_labels: List(String),
+    failures: List(#(RunnerSource, String)),
+  )
+}
+
 pub type NewReviewParams {
   NewReviewParams(
     base_ref: String,
@@ -69,6 +87,7 @@ pub type NewReviewParams {
 }
 
 pub type SsePayload {
+  SseSnapshot(record: ReviewRecord)
   SseEvent(name: String, data: String)
   SseHeartbeat
   SseClosed
@@ -83,15 +102,27 @@ pub type ChatContext {
   )
 }
 
-pub type StoreError {
+pub type LookupError {
   NotFound(String)
-  LimitReached(String)
+}
+
+pub type CreateError {
+  TooManyConcurrentReviews(String)
+}
+
+pub type SubscribeError {
+  SubscribeNotFound(String)
+  TooManySubscribers(String)
 }
 
 pub opaque type Message {
-  CreateReview(params: NewReviewParams, reply: Subject(ReviewRecord))
-  GetReview(id: String, reply: Subject(Result(ReviewRecord, StoreError)))
-  ListReviews(reply: Subject(List(ReviewRecord)))
+  CreateReview(
+    params: NewReviewParams,
+    reply: Subject(Result(ReviewRecord, CreateError)),
+  )
+  AttachWorker(id: String, pid: Pid)
+  GetReview(id: String, reply: Subject(Result(ReviewRecord, LookupError)))
+  ListReviews(reply: Subject(List(ReviewSummary)))
   RecordProgress(id: String, event: ProgressEvent)
   CompleteReview(
     id: String,
@@ -105,28 +136,29 @@ pub opaque type Message {
     finding_id: String,
     status: FindingStatus,
     reply: Subject(
-      Result(#(Finding, BarVerdict, List(#(RunnerSource, String))), StoreError),
+      Result(#(Finding, BarVerdict, List(#(RunnerSource, String))), LookupError),
     ),
   )
   GetChatContext(
     review_id: String,
     finding_id: String,
-    reply: Subject(Result(ChatContext, StoreError)),
+    reply: Subject(Result(ChatContext, LookupError)),
   )
   AppendChatTurns(
     review_id: String,
     finding_id: String,
     user_message: String,
     assistant_message: String,
-    reply: Subject(Result(List(ChatTurn), StoreError)),
+    reply: Subject(Result(List(ChatTurn), LookupError)),
   )
+  CheckSubscribable(id: String, reply: Subject(Result(Nil, SubscribeError)))
   Subscribe(
     review_id: String,
     client: Subject(SsePayload),
-    reply: Subject(Result(#(Int, ReviewRecord), StoreError)),
+    reply: Subject(Result(Int, SubscribeError)),
   )
   Unsubscribe(review_id: String, sub_id: Int)
-  SubscriberDown(process.Down)
+  MonitoredDown(process.Down)
 }
 
 type Subscriber {
@@ -140,16 +172,21 @@ type ActorState {
     reviews: Dict(String, ReviewRecord),
     review_order: List(String),
     subscribers: Dict(String, List(Subscriber)),
+    workers: Dict(Pid, #(String, Monitor)),
   )
 }
 
-const max_reviews = 20
+pub const max_reviews = 20
 
-const max_subscribers_per_review = 16
+pub const max_concurrent_reviews = 4
 
-const max_progress_items = 64
+pub const max_subscribers_per_review = 16
 
-const max_chat_messages_per_finding = 24
+pub const max_progress_items = 64
+
+pub const max_chat_messages_per_finding = 24
+
+pub const max_stored_chat_bytes = 16_384
 
 const call_timeout_ms = 5000
 
@@ -161,13 +198,14 @@ pub fn start() -> Result(Store, actor.StartError) {
       reviews: dict.new(),
       review_order: [],
       subscribers: dict.new(),
+      workers: dict.new(),
     )
   let result =
     actor.new_with_initialiser(5000, fn(self_subject) {
       let selector =
         process.new_selector()
         |> process.select(self_subject)
-        |> process.select_monitors(SubscriberDown)
+        |> process.select_monitors(MonitoredDown)
       actor.initialised(initial)
       |> actor.selecting(selector)
       |> actor.returning(self_subject)
@@ -181,18 +219,25 @@ pub fn start() -> Result(Store, actor.StartError) {
   }
 }
 
-pub fn create_review(store: Store, params: NewReviewParams) -> ReviewRecord {
+pub fn create_review(
+  store: Store,
+  params: NewReviewParams,
+) -> Result(ReviewRecord, CreateError) {
   actor.call(store, call_timeout_ms, fn(reply) { CreateReview(params, reply) })
+}
+
+pub fn attach_worker(store: Store, id: String, pid: Pid) -> Nil {
+  actor.send(store, AttachWorker(id, pid))
 }
 
 pub fn get_review(
   store: Store,
   id: String,
-) -> Result(ReviewRecord, StoreError) {
+) -> Result(ReviewRecord, LookupError) {
   actor.call(store, call_timeout_ms, fn(reply) { GetReview(id, reply) })
 }
 
-pub fn list_reviews(store: Store) -> List(ReviewRecord) {
+pub fn list_reviews(store: Store) -> List(ReviewSummary) {
   actor.call(store, call_timeout_ms, ListReviews)
 }
 
@@ -219,7 +264,7 @@ pub fn update_finding_status(
   review_id: String,
   finding_id: String,
   status: FindingStatus,
-) -> Result(#(Finding, BarVerdict, List(#(RunnerSource, String))), StoreError) {
+) -> Result(#(Finding, BarVerdict, List(#(RunnerSource, String))), LookupError) {
   actor.call(store, call_timeout_ms, fn(reply) {
     UpdateFindingStatus(review_id, finding_id, status, reply)
   })
@@ -229,7 +274,7 @@ pub fn get_chat_context(
   store: Store,
   review_id: String,
   finding_id: String,
-) -> Result(ChatContext, StoreError) {
+) -> Result(ChatContext, LookupError) {
   actor.call(store, call_timeout_ms, fn(reply) {
     GetChatContext(review_id, finding_id, reply)
   })
@@ -241,7 +286,7 @@ pub fn append_chat_turns(
   finding_id: String,
   user_message: String,
   assistant_message: String,
-) -> Result(List(ChatTurn), StoreError) {
+) -> Result(List(ChatTurn), LookupError) {
   actor.call(store, call_timeout_ms, fn(reply) {
     AppendChatTurns(
       review_id,
@@ -253,11 +298,20 @@ pub fn append_chat_turns(
   })
 }
 
+pub fn check_subscribable(
+  store: Store,
+  review_id: String,
+) -> Result(Nil, SubscribeError) {
+  actor.call(store, call_timeout_ms, fn(reply) {
+    CheckSubscribable(review_id, reply)
+  })
+}
+
 pub fn subscribe(
   store: Store,
   review_id: String,
   client: Subject(SsePayload),
-) -> Result(#(Int, ReviewRecord), StoreError) {
+) -> Result(Int, SubscribeError) {
   actor.call(store, call_timeout_ms, fn(reply) {
     Subscribe(review_id, client, reply)
   })
@@ -328,25 +382,24 @@ pub fn encode_review_record(record: ReviewRecord) -> json.Json {
   ])
 }
 
-pub fn encode_review_summary(record: ReviewRecord) -> json.Json {
-  let verdict = review.evaluate_bar(record.findings, record.bar)
-  let lifecycle_str = case record.status {
+pub fn encode_review_summary(summary: ReviewSummary) -> json.Json {
+  let lifecycle_str = case summary.status {
     Running -> "running"
     Completed -> "completed"
     Failed(_) -> "failed"
   }
   json.object([
-    #("id", json.string(record.id)),
+    #("id", json.string(summary.id)),
     #("status", json.string(lifecycle_str)),
-    #("base_ref", json.string(record.base_ref)),
-    #("bar", json.string(review.bar_label(record.bar))),
-    #("verdict", codec.encode_verdict(verdict, record.failures)),
-    #("files_changed", json.int(record.files_changed)),
-    #("finding_count", json.int(list.length(record.findings))),
-    #("failure_count", json.int(list.length(record.failures))),
-    #("completed_tasks", json.int(record.completed_tasks)),
-    #("total_tasks", json.int(record.total_tasks)),
-    #("runners", json.array(record.runner_labels, json.string)),
+    #("base_ref", json.string(summary.base_ref)),
+    #("bar", json.string(review.bar_label(summary.bar))),
+    #("verdict", codec.encode_verdict(summary.verdict, summary.failures)),
+    #("files_changed", json.int(summary.files_changed)),
+    #("finding_count", json.int(summary.finding_count)),
+    #("failure_count", json.int(summary.failure_count)),
+    #("completed_tasks", json.int(summary.completed_tasks)),
+    #("total_tasks", json.int(summary.total_tasks)),
+    #("runners", json.array(summary.runner_labels, json.string)),
   ])
 }
 
@@ -365,49 +418,103 @@ fn encode_progress_item(item: ProgressItem) -> json.Json {
   ])
 }
 
+fn to_summary(record: ReviewRecord) -> ReviewSummary {
+  ReviewSummary(
+    id: record.id,
+    status: record.status,
+    base_ref: record.base_ref,
+    bar: record.bar,
+    verdict: review.evaluate_bar(record.findings, record.bar),
+    files_changed: record.files_changed,
+    finding_count: list.length(record.findings),
+    failure_count: list.length(record.failures),
+    completed_tasks: record.completed_tasks,
+    total_tasks: record.total_tasks,
+    runner_labels: record.runner_labels,
+    failures: record.failures,
+  )
+}
+
 fn handle_message(
   state: ActorState,
   msg: Message,
 ) -> actor.Next(ActorState, Message) {
   case msg {
     CreateReview(params, reply) -> {
-      let id = "rev-" <> int.to_string(state.next_review_id)
-      let total = list.length(params.facets) * list.length(params.runner_specs)
-      let record =
-        ReviewRecord(
-          id: id,
-          status: Running,
-          base_ref: params.base_ref,
-          committed_only: params.committed_only,
-          bar: params.bar,
-          facets: params.facets,
-          runner_labels: params.runner_labels,
-          runner_specs: params.runner_specs,
-          files_changed: params.files_changed,
-          total_tasks: total,
-          completed_tasks: 0,
-          progress: [],
-          findings: [],
-          snippets_by_finding: dict.new(),
-          hint_answers: [],
-          takeaways: [],
-          summaries: [],
-          failures: [],
-          chats: dict.new(),
-        )
-      let #(evicted_reviews, evicted_order, evicted_subs) =
-        enforce_review_cap(state.reviews, state.review_order, state.subscribers)
-      let next_state =
-        ActorState(
-          ..state,
-          next_review_id: state.next_review_id + 1,
-          reviews: dict.insert(evicted_reviews, id, record),
-          review_order: [id, ..evicted_order],
-          subscribers: evicted_subs,
-        )
-      actor.send(reply, record)
-      actor.continue(next_state)
+      let running_count =
+        dict.fold(state.reviews, 0, fn(acc, _id, rec) {
+          case rec.status {
+            Running -> acc + 1
+            Completed | Failed(_) -> acc
+          }
+        })
+      case running_count >= max_concurrent_reviews {
+        True -> {
+          actor.send(
+            reply,
+            Error(TooManyConcurrentReviews(
+              "Too many concurrent reviews running (max "
+              <> int.to_string(max_concurrent_reviews)
+              <> ")",
+            )),
+          )
+          actor.continue(state)
+        }
+        False -> {
+          let id = "rev-" <> int.to_string(state.next_review_id)
+          let total =
+            list.length(params.facets) * list.length(params.runner_specs)
+          let record =
+            ReviewRecord(
+              id: id,
+              status: Running,
+              base_ref: params.base_ref,
+              committed_only: params.committed_only,
+              bar: params.bar,
+              facets: params.facets,
+              runner_labels: params.runner_labels,
+              runner_specs: params.runner_specs,
+              files_changed: params.files_changed,
+              total_tasks: total,
+              completed_tasks: 0,
+              progress: [],
+              findings: [],
+              snippets_by_finding: dict.new(),
+              hint_answers: [],
+              takeaways: [],
+              summaries: [],
+              failures: [],
+              chats: dict.new(),
+            )
+          let #(evicted_reviews, evicted_order, evicted_subs) =
+            enforce_review_cap(
+              state.reviews,
+              state.review_order,
+              state.subscribers,
+            )
+          let next_state =
+            ActorState(
+              ..state,
+              next_review_id: state.next_review_id + 1,
+              reviews: dict.insert(evicted_reviews, id, record),
+              review_order: [id, ..evicted_order],
+              subscribers: evicted_subs,
+            )
+          actor.send(reply, Ok(record))
+          actor.continue(next_state)
+        }
+      }
     }
+
+    AttachWorker(id, pid) ->
+      case dict.get(state.reviews, id) {
+        Ok(ReviewRecord(status: Running, ..)) -> {
+          let mon = process.monitor(pid)
+          let next_workers = dict.insert(state.workers, pid, #(id, mon))
+          actor.continue(ActorState(..state, workers: next_workers))
+        }
+        _ -> actor.continue(state)
+      }
 
     GetReview(id, reply) -> {
       let res = case dict.get(state.reviews, id) {
@@ -419,11 +526,14 @@ fn handle_message(
     }
 
     ListReviews(reply) -> {
-      let records =
+      let summaries =
         list.filter_map(state.review_order, fn(id) {
-          dict.get(state.reviews, id)
+          case dict.get(state.reviews, id) {
+            Ok(rec) -> Ok(to_summary(rec))
+            Error(Nil) -> Error(Nil)
+          }
         })
-      actor.send(reply, records)
+      actor.send(reply, summaries)
       actor.continue(state)
     }
 
@@ -453,7 +563,7 @@ fn handle_message(
               completed_tasks: next_completed,
               progress: next_progress,
             )
-          let payload =
+          broadcast_lazy(state.subscribers, id, "progress", fn() {
             json.object([
               #("review_id", json.string(id)),
               #("completed_tasks", json.int(updated.completed_tasks)),
@@ -461,7 +571,7 @@ fn handle_message(
               #("item", encode_progress_item(item)),
             ])
             |> json.to_string
-          broadcast(state.subscribers, id, SseEvent("progress", payload))
+          })
           actor.continue(
             ActorState(
               ..state,
@@ -489,38 +599,22 @@ fn handle_message(
               summaries: result.summaries,
               failures: result.failures,
             )
-          let payload = updated |> encode_review_record |> json.to_string
-          broadcast(state.subscribers, id, SseEvent("completed", payload))
+          let next_workers = detach_worker_for_review(state.workers, id)
+          broadcast_lazy(state.subscribers, id, "completed", fn() {
+            updated |> encode_review_record |> json.to_string
+          })
           actor.continue(
             ActorState(
               ..state,
               reviews: dict.insert(state.reviews, id, updated),
+              workers: next_workers,
             ),
           )
         }
       }
 
     FailReview(id, reason) ->
-      case dict.get(state.reviews, id) {
-        Error(Nil) -> actor.continue(state)
-        Ok(record) -> {
-          let updated = ReviewRecord(..record, status: Failed(reason))
-          let payload =
-            json.object([
-              #("review_id", json.string(id)),
-              #("status", json.string("failed")),
-              #("error", json.string(reason)),
-            ])
-            |> json.to_string
-          broadcast(state.subscribers, id, SseEvent("error", payload))
-          actor.continue(
-            ActorState(
-              ..state,
-              reviews: dict.insert(state.reviews, id, updated),
-            ),
-          )
-        }
-      }
+      actor.continue(mark_review_failed(state, id, reason))
 
     UpdateFindingStatus(review_id, finding_id, status, reply) ->
       case dict.get(state.reviews, review_id) {
@@ -540,17 +634,21 @@ fn handle_message(
             Ok(#(updated_finding, updated_findings)) -> {
               let updated = ReviewRecord(..record, findings: updated_findings)
               let verdict = review.evaluate_bar(updated_findings, updated.bar)
-              let payload =
-                json.object([
-                  #("review_id", json.string(review_id)),
-                  #("finding", codec.encode_finding(updated_finding)),
-                  #("verdict", codec.encode_verdict(verdict, updated.failures)),
-                ])
-                |> json.to_string
-              broadcast(
+              broadcast_lazy(
                 state.subscribers,
                 review_id,
-                SseEvent("finding_status", payload),
+                "finding_status",
+                fn() {
+                  json.object([
+                    #("review_id", json.string(review_id)),
+                    #("finding", codec.encode_finding(updated_finding)),
+                    #(
+                      "verdict",
+                      codec.encode_verdict(verdict, updated.failures),
+                    ),
+                  ])
+                  |> json.to_string
+                },
               )
               actor.send(
                 reply,
@@ -626,10 +724,14 @@ fn handle_message(
                 Ok(turns) -> turns
                 Error(Nil) -> []
               }
+              let bounded_user =
+                truncate_utf8(string.trim(user_msg), max_stored_chat_bytes)
+              let bounded_assistant =
+                truncate_utf8(string.trim(assistant_msg), max_stored_chat_bytes)
               let next_turns =
                 list.append(existing, [
-                  ChatTurn("user", string.trim(user_msg)),
-                  ChatTurn("assistant", string.trim(assistant_msg)),
+                  ChatTurn("user", bounded_user),
+                  ChatTurn("assistant", bounded_assistant),
                 ])
                 |> keep_last(max_chat_messages_per_finding)
               let updated =
@@ -637,14 +739,14 @@ fn handle_message(
                   ..record,
                   chats: dict.insert(record.chats, finding_id, next_turns),
                 )
-              let payload =
+              broadcast_lazy(state.subscribers, review_id, "chat", fn() {
                 json.object([
                   #("review_id", json.string(review_id)),
                   #("finding_id", json.string(finding_id)),
                   #("messages", json.array(next_turns, encode_chat_turn)),
                 ])
                 |> json.to_string
-              broadcast(state.subscribers, review_id, SseEvent("chat", payload))
+              })
               actor.send(reply, Ok(next_turns))
               actor.continue(
                 ActorState(
@@ -656,10 +758,35 @@ fn handle_message(
           }
       }
 
+    CheckSubscribable(review_id, reply) -> {
+      let res = case dict.get(state.reviews, review_id) {
+        Error(Nil) ->
+          Error(SubscribeNotFound("Review not found: " <> review_id))
+        Ok(_) -> {
+          let current = case dict.get(state.subscribers, review_id) {
+            Ok(subs) -> subs
+            Error(Nil) -> []
+          }
+          case list.length(current) >= max_subscribers_per_review {
+            True ->
+              Error(TooManySubscribers(
+                "Too many active event streams for review " <> review_id,
+              ))
+            False -> Ok(Nil)
+          }
+        }
+      }
+      actor.send(reply, res)
+      actor.continue(state)
+    }
+
     Subscribe(review_id, client, reply) ->
       case dict.get(state.reviews, review_id) {
         Error(Nil) -> {
-          actor.send(reply, Error(NotFound("Review not found: " <> review_id)))
+          actor.send(
+            reply,
+            Error(SubscribeNotFound("Review not found: " <> review_id)),
+          )
           actor.continue(state)
         }
         Ok(record) -> {
@@ -671,7 +798,7 @@ fn handle_message(
             True -> {
               actor.send(
                 reply,
-                Error(LimitReached(
+                Error(TooManySubscribers(
                   "Too many active event streams for review " <> review_id,
                 )),
               )
@@ -682,7 +809,7 @@ fn handle_message(
                 Error(Nil) -> {
                   actor.send(
                     reply,
-                    Error(LimitReached("Invalid subscriber process")),
+                    Error(TooManySubscribers("Invalid subscriber process")),
                   )
                   actor.continue(state)
                 }
@@ -692,7 +819,10 @@ fn handle_message(
                   let sub = Subscriber(sub_id, pid, mon, client)
                   let next_subs =
                     dict.insert(state.subscribers, review_id, [sub, ..current])
-                  actor.send(reply, Ok(#(sub_id, record)))
+                  // Enqueue initial snapshot directly from the store process so
+                  // Erlang FIFO ordering guarantees it precedes any later events.
+                  process.send(client, SseSnapshot(record))
+                  actor.send(reply, Ok(sub_id))
                   actor.continue(
                     ActorState(
                       ..state,
@@ -728,32 +858,102 @@ fn handle_message(
         }
       }
 
-    SubscriberDown(down) ->
+    MonitoredDown(down) ->
       case down {
-        process.ProcessDown(_mon, pid, _reason) -> {
-          let cleaned =
-            dict.fold(state.subscribers, dict.new(), fn(acc, rev_id, subs) {
-              let alive = list.filter(subs, fn(s) { s.pid != pid })
-              case alive {
-                [] -> acc
-                _ -> dict.insert(acc, rev_id, alive)
+        process.ProcessDown(_mon, pid, reason) -> {
+          let state_after_worker = case dict.get(state.workers, pid) {
+            Error(Nil) -> state
+            Ok(#(rev_id, _wmon)) -> {
+              let next_workers = dict.delete(state.workers, pid)
+              let cleaned_state = ActorState(..state, workers: next_workers)
+              case reason {
+                process.Normal -> cleaned_state
+                _ ->
+                  mark_review_failed(
+                    cleaned_state,
+                    rev_id,
+                    "Review worker crashed unexpectedly",
+                  )
               }
-            })
-          actor.continue(ActorState(..state, subscribers: cleaned))
+            }
+          }
+          let cleaned_subs =
+            dict.fold(
+              state_after_worker.subscribers,
+              dict.new(),
+              fn(acc, rev_id, subs) {
+                let alive = list.filter(subs, fn(s) { s.pid != pid })
+                case alive {
+                  [] -> acc
+                  _ -> dict.insert(acc, rev_id, alive)
+                }
+              },
+            )
+          actor.continue(
+            ActorState(..state_after_worker, subscribers: cleaned_subs),
+          )
         }
         process.PortDown(_, _, _) -> actor.continue(state)
       }
   }
 }
 
-fn broadcast(
+fn mark_review_failed(
+  state: ActorState,
+  id: String,
+  reason: String,
+) -> ActorState {
+  let next_workers = detach_worker_for_review(state.workers, id)
+  case dict.get(state.reviews, id) {
+    Error(Nil) -> ActorState(..state, workers: next_workers)
+    Ok(ReviewRecord(status: Running, ..) as record) -> {
+      let updated = ReviewRecord(..record, status: Failed(reason))
+      broadcast_lazy(state.subscribers, id, "error", fn() {
+        json.object([
+          #("review_id", json.string(id)),
+          #("status", json.string("failed")),
+          #("error", json.string(reason)),
+        ])
+        |> json.to_string
+      })
+      ActorState(
+        ..state,
+        reviews: dict.insert(state.reviews, id, updated),
+        workers: next_workers,
+      )
+    }
+    Ok(_) -> ActorState(..state, workers: next_workers)
+  }
+}
+
+fn detach_worker_for_review(
+  workers: Dict(Pid, #(String, Monitor)),
+  review_id: String,
+) -> Dict(Pid, #(String, Monitor)) {
+  dict.fold(workers, dict.new(), fn(acc, pid, entry) {
+    let #(rid, mon) = entry
+    case rid == review_id {
+      True -> {
+        process.demonitor_process(mon)
+        acc
+      }
+      False -> dict.insert(acc, pid, entry)
+    }
+  })
+}
+
+fn broadcast_lazy(
   subscribers: Dict(String, List(Subscriber)),
   review_id: String,
-  payload: SsePayload,
+  event_name: String,
+  build_json: fn() -> String,
 ) -> Nil {
   case dict.get(subscribers, review_id) {
-    Error(Nil) -> Nil
-    Ok(subs) -> list.each(subs, fn(sub) { process.send(sub.client, payload) })
+    Error(Nil) | Ok([]) -> Nil
+    Ok(subs) -> {
+      let payload = SseEvent(event_name, build_json())
+      list.each(subs, fn(sub) { process.send(sub.client, payload) })
+    }
   }
 }
 
@@ -861,5 +1061,40 @@ fn keep_last(items: List(a), cap: Int) -> List(a) {
   case len > cap {
     True -> list.drop(items, len - cap)
     False -> items
+  }
+}
+
+fn truncate_utf8(text: String, max_bytes: Int) -> String {
+  let bytes =
+    text
+    |> bit_array.from_string
+    |> bit_array.byte_size
+  case bytes <= max_bytes {
+    True -> text
+    False ->
+      take_within_bytes(text, max_bytes, 0, [])
+      |> list.reverse
+      |> string.concat
+  }
+}
+
+fn take_within_bytes(
+  rest: String,
+  max_bytes: Int,
+  used: Int,
+  acc: List(String),
+) -> List(String) {
+  case string.pop_grapheme(rest) {
+    Error(Nil) -> acc
+    Ok(#(g, tail)) -> {
+      let size =
+        g
+        |> bit_array.from_string
+        |> bit_array.byte_size
+      case used + size <= max_bytes {
+        True -> take_within_bytes(tail, max_bytes, used + size, [g, ..acc])
+        False -> acc
+      }
+    }
   }
 }
