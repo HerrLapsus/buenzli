@@ -1,6 +1,6 @@
 # buenzli — Living Codebase Guide
 
-> **Last Updated:** Phase 2 Desktop Workbench Complete (`buenzli serve` + SolidJS Finding Workbench)  
+> **Last Updated:** Phase 2 Complete (Loopback HTTP+SSE Server + SolidJS Desktop Workbench + Rust `ratatui` TUI)  
 > **Purpose:** Single-stop map of how `buenzli` works—updated at the end of every milestone so the owner can inspect any subsystem without gating every PR.
 
 ---
@@ -25,11 +25,11 @@
 | `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, DNS-rebinding & Origin guards, `buenzli serve`) | **Phase 2 Done** |
 | `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop workbench (`api.ts`, `App.tsx`, `ReviewLauncher`, `DiffSnippet`, `FindingChat`: filters, cross-model comparison, inline hunks, chat, SSE) | **Phase 2 Done** |
 | `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton (Phase 2) |
-| `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client over loopback HTTP/SSE API | Phase 2 |
+| `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client (`models.rs`, `api.rs`, `app.rs`, `ui.rs`, `main.rs`: SSE live updates, filters, inline hunks, model comparison, chat, launcher, OSC 52 copy) | **Phase 2 Done** |
 
 ---
 
-## 2. End-to-End Data Flow (Phase 2 Desktop Active)
+## 2. End-to-End Data Flow (Phase 2 Complete)
 
 ```mermaid
 flowchart LR
@@ -44,7 +44,7 @@ flowchart LR
   Merge --> State["state.gleam (Bounded OTP Store + Monitored SSE PubSub)"]
   State --> API["server.gleam (Loopback mist HTTP + SSE)"]
   API --> GUI["apps/desktop (Tauri v2 + SolidJS)"]
-  API -. "Next" .-> TUI["apps/tui (Rust ratatui)"]
+  API --> TUI["apps/tui (Rust ratatui)"]
 ```
 
 ---

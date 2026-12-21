@@ -111,16 +111,57 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: cargo test
 
+  tui:
+    name: TUI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/tui
+
+      - name: Rust format check
+        working-directory: apps/tui
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy
+        working-directory: apps/tui
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: apps/tui
+        run: cargo test
+
+      - name: TUI CLI help smoke test
+        working-directory: apps/tui
+        run: cargo run -- --help
+
   cargo-deny:
     name: Cargo Deny
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run cargo-deny
+      - name: Run cargo-deny (Desktop)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: apps/desktop/src-tauri/Cargo.toml
+          arguments: --all-features --config apps/desktop/src-tauri/deny.toml
+          command: check
+
+      - name: Run cargo-deny (TUI)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: apps/tui/Cargo.toml
           arguments: --all-features --config apps/desktop/src-tauri/deny.toml
           command: check
 
