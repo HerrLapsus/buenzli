@@ -667,6 +667,7 @@ fn handle_start_review(
           repo_cfg,
           files,
           display_base,
+          effective_committed,
           pr_title,
           pr_body,
           bar,
@@ -684,7 +685,7 @@ fn handle_start_review(
               store,
               NewReviewParams(
                 base_ref: display_base,
-                committed_only: input.committed_only,
+                committed_only: effective_committed,
                 bar: bar,
                 facets: facets,
                 runner_labels: runner_labels,
@@ -737,6 +738,7 @@ fn validate_and_resolve_start(
     Config,
     List(FileDiff),
     String,
+    Bool,
     Option(String),
     Option(String),
     QualityBar,
@@ -780,11 +782,12 @@ fn validate_and_resolve_start(
                       let loaded_source = case pr_opt {
                         Some(pr) ->
                           case cfg.pr_loader(cfg.repo_dir, pr) {
-                            Error(err) -> Error(#(400, err))
+                            Error(err) -> Error(#(502, err))
                             Ok(pr_ctx) ->
                               Ok(#(
                                 pr_ctx.raw_diff,
                                 "PR " <> github.format_pr_target(pr),
+                                False,
                                 Some(pr_ctx.meta.title),
                                 Some(pr_ctx.meta.body),
                               ))
@@ -802,13 +805,25 @@ fn validate_and_resolve_start(
                               {
                                 Error(err) -> Error(#(400, err))
                                 Ok(raw_diff) ->
-                                  Ok(#(raw_diff, clean_ref, None, None))
+                                  Ok(#(
+                                    raw_diff,
+                                    clean_ref,
+                                    input.committed_only,
+                                    None,
+                                    None,
+                                  ))
                               }
                           }
                       }
                       case loaded_source {
                         Error(err) -> Error(err)
-                        Ok(#(raw_diff, display_base, pr_title, pr_body)) -> {
+                        Ok(#(
+                          raw_diff,
+                          display_base,
+                          effective_committed,
+                          pr_title,
+                          pr_body,
+                        )) -> {
                           let files =
                             raw_diff
                             |> diff.parse
@@ -835,6 +850,7 @@ fn validate_and_resolve_start(
                             repo_cfg,
                             files,
                             display_base,
+                            effective_committed,
                             pr_title,
                             pr_body,
                             bar,

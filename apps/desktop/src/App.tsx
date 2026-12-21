@@ -647,7 +647,17 @@ export default function App() {
                   <Show when={rep().commit_sha}>
                     {(sha) => <code>{sha().slice(0, 10)}</code>}
                   </Show>
+                  <Show when={rep().failing_run_name}>
+                    {(name) => <span class="failure-item">Workflow: {name()}</span>}
+                  </Show>
                 </div>
+                <Show when={rep().failing_run_url}>
+                  {(url) => (
+                    <p class="muted">
+                      Run URL: <code>{url()}</code>
+                    </p>
+                  )}
+                </Show>
                 <Show when={rep().error_excerpt}>
                   {(excerpt) => (
                     <pre class="cmd-block post-merge-excerpt">{excerpt()}</pre>

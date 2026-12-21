@@ -1,11 +1,15 @@
+import buenzli/cli
 import buenzli/diff.{Added, CodeSnippet, DiffLine}
 import buenzli/github.{
-  PostMergeFailed, PostMergeNoRuns, PostMergePassed, PostMergePending,
-  PostMergePr, PostMergeReport, PostMergeSha, PrNumber, PrUrl, WorkflowRun,
+  PostMergeFailed, PostMergeNoRuns, PostMergeNotMerged, PostMergePassed,
+  PostMergePending, PostMergePr, PostMergeReport, PostMergeSha, PrNumber, PrUrl,
+  WorkflowRun,
 }
 import buenzli/review.{
   Cli, CodeLocation, Finding, High, Major, Medium, Open, RunnerSource, Security,
 }
+import gleam/bit_array
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import gleeunit/should
@@ -27,6 +31,16 @@ pub fn parse_pr_ref_validates_numbers_and_github_urls_test() {
   github.parse_pr_ref("https://github.com/../buenzli/pull/15")
   |> should.be_error
   github.parse_pr_ref("https://github.com/a/b/pull/15?foo=1")
+  |> should.be_error
+  github.parse_pr_ref("https://github.com:8443/a/b/pull/15")
+  |> should.be_error
+  github.parse_pr_ref("https://user@github.com/a/b/pull/15")
+  |> should.be_error
+  github.parse_pr_ref("https://github.com/a/b/pull/15#frag")
+  |> should.be_error
+  github.parse_pr_ref("0")
+  |> should.be_error
+  github.parse_pr_ref("#0")
   |> should.be_error
 }
 
@@ -59,6 +73,18 @@ pub fn decode_pr_metadata_and_workflow_runs_test() {
   status |> should.equal(PostMergeFailed)
   failing |> should.be_some
   string.contains(summary, "FAILED") |> should.be_true
+
+  // Reject hostile mergeCommit.oid and non-positive databaseId from untrusted JSON
+  let bad_sha_json =
+    "{\"number\":14,\"title\":\"X\",\"baseRefName\":\"main\",\"headRefName\":\"b\",\"url\":\"https://github.com/a/b/pull/14\",\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"--evil-flag\"}}"
+  github.decode_pr_metadata(bad_sha_json) |> should.be_error
+
+  let bad_run_id_json =
+    "[{\"databaseId\":0,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\"url\":\"\"}]"
+  github.decode_workflow_runs(bad_run_id_json) |> should.be_error
+  let neg_run_id_json =
+    "[{\"databaseId\":-7,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\"url\":\"\"}]"
+  github.decode_workflow_runs(neg_run_id_json) |> should.be_error
 }
 
 pub fn classify_post_merge_runs_handles_all_states_test() {
@@ -121,8 +147,50 @@ pub fn format_finding_comment_uses_dynamic_fences_and_sanitizes_marker_test() {
   let comment = github.format_finding_comment(finding, Some(snippet))
   string.contains(
     comment,
-    "<!-- buenzli-finding-id: src/a.gleam:2:security:badid -->",
+    "<!-- buenzli-finding-id: src/a.gleam:2:security:bad-id -->",
   )
   |> should.be_true
   string.contains(comment, "````\n```gleam") |> should.be_true
+
+  // Nested breakout payloads cannot reconstruct `-->` or `--!>`
+  let nested = github.sanitize_comment_marker("a---->>b--!>c")
+  string.contains(nested, "--") |> should.be_false
+  string.contains(nested, ">") |> should.be_false
+}
+
+pub fn build_comment_args_enforces_equals_flag_and_windows_argv_budget_test() {
+  let huge_body = "-" <> string.repeat("a", 30_000)
+  let args = github.build_comment_args(PrNumber(15), huge_body)
+  let assert Ok(body_arg) =
+    list.find(args, fn(a) { string.starts_with(a, "--body=-") })
+  let body_bytes = body_arg |> bit_array.from_string |> bit_array.byte_size
+  { body_bytes <= 24_050 } |> should.be_true
+}
+
+pub fn extract_excerpt_and_post_merge_exit_codes_edge_cases_test() {
+  github.extract_first_error_excerpt("") |> should.equal(None)
+  github.extract_first_error_excerpt("   \n\r\n  ") |> should.equal(None)
+  let assert Some(fallback) =
+    github.extract_first_error_excerpt("line one\nline two\n")
+  string.contains(fallback, "line one") |> should.be_true
+
+  // All 5 post-merge exit codes with and without --require-pass
+  cli.post_merge_exit_code(False, PostMergeFailed) |> should.equal(0)
+  cli.post_merge_exit_code(True, PostMergePassed) |> should.equal(0)
+  cli.post_merge_exit_code(True, PostMergeFailed) |> should.equal(3)
+  cli.post_merge_exit_code(True, PostMergePending) |> should.equal(2)
+  cli.post_merge_exit_code(True, PostMergeNoRuns) |> should.equal(2)
+  cli.post_merge_exit_code(True, PostMergeNotMerged) |> should.equal(2)
+}
+
+pub fn comment_cli_allows_help_flag_as_body_value_test() {
+  let assert Ok(cli.Comment(opts)) =
+    cli.parse_args(["comment", "--pr", "15", "--body", "--help", "--confirm"])
+  opts.body |> should.equal("--help")
+  opts.confirmed |> should.be_true
+
+  cli.parse_args(["comment", "--help"]) |> should.equal(Ok(cli.Help))
+  cli.parse_args(["comment", "--pr", "15", "--body", "   "])
+  |> should.be_error
+  cli.parse_args(["post-merge", "15", "extra"]) |> should.be_error
 }

@@ -1,5 +1,6 @@
 import buenzli/diff.{type CodeSnippet}
 import buenzli/proc
+import buenzli/render
 import buenzli/review.{type Finding}
 import gleam/bit_array
 import gleam/dynamic/decode
@@ -16,9 +17,9 @@ const max_gh_meta_bytes = 1_048_576
 
 const max_gh_diff_bytes = 10_000_000
 
-const max_gh_log_bytes = 131_072
+const max_gh_log_bytes = 2_097_152
 
-const max_comment_bytes = 60_000
+const max_comment_bytes = 24_000
 
 const max_excerpt_lines = 12
 
@@ -151,23 +152,37 @@ pub fn load_pr(
           repo_flag_args(target),
         )
       case
-        proc.run("gh", diff_args, repo_dir, gh_timeout_ms, max_gh_diff_bytes)
+        proc.run_stdout(
+          "gh",
+          diff_args,
+          repo_dir,
+          gh_timeout_ms,
+          max_gh_diff_bytes,
+        )
       {
         Error(err) -> Error("Failed to run gh pr diff: " <> err)
         Ok(res) ->
           case res.exit_code == 0 {
             True -> Ok(PrContext(meta: meta, raw_diff: res.output))
             False ->
-              Error(
-                "gh pr diff failed (exit "
-                <> int.to_string(res.exit_code)
-                <> "): "
-                <> truncate_error(res.output),
-              )
+              Error(format_gh_failure("gh pr diff", res.exit_code, res.output))
           }
       }
     }
   }
+}
+
+pub fn build_comment_args(target: PrTarget, body: String) -> List(String) {
+  let bounded = truncate_utf8(string.trim(body), max_comment_bytes)
+  list.append(
+    [
+      "pr",
+      "comment",
+      int.to_string(pr_number(target)),
+      "--body=" <> bounded,
+    ],
+    repo_flag_args(target),
+  )
 }
 
 pub fn post_pr_comment(
@@ -179,30 +194,20 @@ pub fn post_pr_comment(
   case clean_body == "" {
     True -> Error("Comment body cannot be empty")
     False -> {
-      let bounded = truncate_utf8(clean_body, max_comment_bytes)
-      let args =
-        list.append(
-          [
-            "pr",
-            "comment",
-            int.to_string(pr_number(target)),
-            "--body",
-            bounded,
-          ],
-          repo_flag_args(target),
-        )
-      case proc.run("gh", args, repo_dir, gh_timeout_ms, max_gh_meta_bytes) {
+      let args = build_comment_args(target, clean_body)
+      case
+        proc.run_stdout("gh", args, repo_dir, gh_timeout_ms, max_gh_meta_bytes)
+      {
         Error(err) -> Error("Failed to run gh pr comment: " <> err)
         Ok(res) ->
           case res.exit_code == 0 {
             True -> Ok(string.trim(res.output))
             False ->
-              Error(
-                "gh pr comment failed (exit "
-                <> int.to_string(res.exit_code)
-                <> "): "
-                <> truncate_error(res.output),
-              )
+              Error(format_gh_failure(
+                "gh pr comment",
+                res.exit_code,
+                res.output,
+              ))
           }
       }
     }
@@ -219,7 +224,7 @@ pub fn check_post_merge(
         Error(err) -> Error(err)
         Ok(meta) ->
           case string.uppercase(meta.state) == "MERGED", meta.merge_commit_sha {
-            True, Some(sha) if sha != "" ->
+            True, Some(sha) ->
               check_commit_runs(
                 repo_dir,
                 format_pr_target(pr),
@@ -243,7 +248,11 @@ pub fn check_post_merge(
               )
           }
       }
-    PostMergeSha(sha) -> check_commit_runs(repo_dir, sha, sha, [])
+    PostMergeSha(sha) ->
+      case resolve_full_commit_sha(repo_dir, sha) {
+        Error(err) -> Error(err)
+        Ok(full_sha) -> check_commit_runs(repo_dir, sha, full_sha, [])
+      }
   }
 }
 
@@ -284,7 +293,7 @@ pub fn format_finding_comment(
   let suggestion_part = case finding.suggestion {
     None -> None
     Some(code) -> {
-      let fence = safe_code_fence(code)
+      let fence = render.safe_code_fence(code)
       Some("**Suggested Fix:**\n" <> fence <> "\n" <> code <> "\n" <> fence)
     }
   }
@@ -316,28 +325,34 @@ pub fn decode_pr_metadata(raw: String) -> Result(PrMetadata, String) {
       None,
       decode.optional(merge_commit_decoder),
     )
-    let sha = case merge_commit {
-      Some(s) ->
-        case string.trim(s) {
-          "" -> None
-          clean -> Some(clean)
-        }
-      None -> None
-    }
-    decode.success(PrMetadata(
-      number: number,
-      title: title,
-      body: body,
-      base_ref: base_ref,
-      head_ref: head_ref,
-      url: url,
-      state: state,
-      merge_commit_sha: sha,
+    decode.success(#(
+      number,
+      title,
+      body,
+      base_ref,
+      head_ref,
+      url,
+      state,
+      merge_commit,
     ))
   }
   case json.parse(raw, decoder) {
-    Ok(meta) -> Ok(meta)
     Error(err) -> Error("Invalid gh pr view JSON: " <> string.inspect(err))
+    Ok(#(number, title, body, base_ref, head_ref, url, state, merge_commit)) ->
+      case validate_optional_merge_sha(merge_commit) {
+        Error(err) -> Error(err)
+        Ok(valid_sha) ->
+          Ok(PrMetadata(
+            number: number,
+            title: title,
+            body: body,
+            base_ref: base_ref,
+            head_ref: head_ref,
+            url: url,
+            state: state,
+            merge_commit_sha: valid_sha,
+          ))
+      }
   }
 }
 
@@ -364,8 +379,15 @@ pub fn decode_workflow_runs(raw: String) -> Result(List(WorkflowRun), String) {
     ))
   }
   case json.parse(raw, decode.list(run_decoder)) {
-    Ok(runs) -> Ok(runs)
     Error(err) -> Error("Invalid gh run list JSON: " <> string.inspect(err))
+    Ok(runs) ->
+      case list.all(runs, fn(r) { r.id > 0 }) {
+        True -> Ok(runs)
+        False ->
+          Error(
+            "Invalid gh run list JSON: workflow run databaseId must be positive",
+          )
+      }
   }
 }
 
@@ -485,7 +507,7 @@ pub fn render_post_merge_markdown(report: PostMergeReport) -> String {
   let excerpt_section = case report.error_excerpt {
     None -> ""
     Some(excerpt) -> {
-      let fence = safe_code_fence(excerpt)
+      let fence = render.safe_code_fence(excerpt)
       "\n\n## First Error Excerpt\n"
       <> fence
       <> "\n"
@@ -520,19 +542,82 @@ fn fetch_pr_metadata(
       ],
       repo_flag_args(target),
     )
-  case proc.run("gh", args, repo_dir, gh_timeout_ms, max_gh_meta_bytes) {
+  case proc.run_stdout("gh", args, repo_dir, gh_timeout_ms, max_gh_meta_bytes) {
     Error(err) -> Error("Failed to run gh pr view: " <> err)
     Ok(res) ->
       case res.exit_code == 0 {
         True -> decode_pr_metadata(res.output)
         False ->
+          Error(format_gh_failure("gh pr view", res.exit_code, res.output))
+      }
+  }
+}
+
+fn resolve_full_commit_sha(
+  repo_dir: String,
+  sha: String,
+) -> Result(String, String) {
+  case is_valid_commit_sha(sha) {
+    False -> Error("Invalid commit SHA")
+    True ->
+      case string.length(sha) == 40 {
+        True -> Ok(string.lowercase(sha))
+        False ->
+          case
+            proc.run_stdout(
+              "git",
+              ["rev-parse", "--verify", sha <> "^{commit}"],
+              repo_dir,
+              gh_timeout_ms,
+              128,
+            )
+          {
+            Ok(res) if res.exit_code == 0 -> {
+              let expanded = string.lowercase(string.trim(res.output))
+              case
+                string.length(expanded) == 40 && is_valid_commit_sha(expanded)
+              {
+                True -> Ok(expanded)
+                False -> resolve_sha_via_gh_api(repo_dir, sha)
+              }
+            }
+            _ -> resolve_sha_via_gh_api(repo_dir, sha)
+          }
+      }
+  }
+}
+
+fn resolve_sha_via_gh_api(
+  repo_dir: String,
+  sha: String,
+) -> Result(String, String) {
+  case
+    proc.run_stdout(
+      "gh",
+      ["api", "repos/{owner}/{repo}/commits/" <> sha, "--jq", ".sha"],
+      repo_dir,
+      gh_timeout_ms,
+      256,
+    )
+  {
+    Ok(res) if res.exit_code == 0 -> {
+      let expanded = string.lowercase(string.trim(res.output))
+      case string.length(expanded) == 40 && is_valid_commit_sha(expanded) {
+        True -> Ok(expanded)
+        False ->
           Error(
-            "gh pr view failed (exit "
-            <> int.to_string(res.exit_code)
-            <> "): "
-            <> truncate_error(res.output),
+            "Could not expand abbreviated commit SHA '"
+            <> sha
+            <> "' to a full 40-char SHA",
           )
       }
+    }
+    _ ->
+      Error(
+        "Could not expand abbreviated commit SHA '"
+        <> sha
+        <> "' (pass a full 40-char SHA or run inside the repository)",
+      )
   }
 }
 
@@ -542,61 +627,64 @@ fn check_commit_runs(
   sha: String,
   repo_args: List(String),
 ) -> Result(PostMergeReport, String) {
-  let args =
-    list.append(
-      [
-        "run",
-        "list",
-        "--commit",
-        sha,
-        "--limit",
-        "10",
-        "--json",
-        "databaseId,name,status,conclusion,url",
-      ],
-      repo_args,
-    )
-  case proc.run("gh", args, repo_dir, gh_timeout_ms, max_gh_meta_bytes) {
-    Error(err) -> Error("Failed to run gh run list: " <> err)
-    Ok(res) ->
-      case res.exit_code == 0 {
-        False ->
-          Error(
-            "gh run list failed (exit "
-            <> int.to_string(res.exit_code)
-            <> "): "
-            <> truncate_error(res.output),
-          )
-        True ->
-          case decode_workflow_runs(res.output) {
-            Error(err) -> Error(err)
-            Ok(runs) -> {
-              let #(status, failing_opt, summary) =
-                classify_post_merge_runs(runs)
-              let #(fail_name, fail_url, excerpt) = case failing_opt {
-                None -> #(None, None, None)
-                Some(run) -> #(
-                  Some(run.name),
-                  case run.url {
-                    "" -> None
-                    u -> Some(u)
-                  },
-                  fetch_first_failed_excerpt(repo_dir, run.id, repo_args),
-                )
+  case is_valid_commit_sha(sha) {
+    False -> Error("Invalid merge commit SHA")
+    True -> {
+      let clean_sha = string.lowercase(string.trim(sha))
+      let args =
+        list.append(
+          [
+            "run",
+            "list",
+            "--commit",
+            clean_sha,
+            "--limit",
+            "10",
+            "--json",
+            "databaseId,name,status,conclusion,url",
+          ],
+          repo_args,
+        )
+      case
+        proc.run_stdout("gh", args, repo_dir, gh_timeout_ms, max_gh_meta_bytes)
+      {
+        Error(err) -> Error("Failed to run gh run list: " <> err)
+        Ok(res) ->
+          case res.exit_code == 0 {
+            False ->
+              Error(format_gh_failure("gh run list", res.exit_code, res.output))
+            True ->
+              case decode_workflow_runs(res.output) {
+                Error(err) -> Error(err)
+                Ok(runs) -> {
+                  let #(status, failing_opt, summary) =
+                    classify_post_merge_runs(runs)
+                  let #(fail_name, fail_url, excerpt) = case failing_opt {
+                    None -> #(None, None, None)
+                    Some(run) -> #(
+                      Some(run.name),
+                      case run.url {
+                        "" -> None
+                        u -> Some(u)
+                      },
+                      fetch_first_failed_excerpt(repo_dir, run.id, repo_args),
+                    )
+                  }
+                  Ok(PostMergeReport(
+                    target: target_label,
+                    commit_sha: Some(clean_sha),
+                    status: status,
+                    summary: summary,
+                    failing_run_name: fail_name,
+                    failing_run_url: fail_url,
+                    error_excerpt: excerpt,
+                    runs: runs,
+                  ))
+                }
               }
-              Ok(PostMergeReport(
-                target: target_label,
-                commit_sha: Some(sha),
-                status: status,
-                summary: summary,
-                failing_run_name: fail_name,
-                failing_run_url: fail_url,
-                error_excerpt: excerpt,
-                runs: runs,
-              ))
-            }
           }
       }
+    }
   }
 }
 
@@ -605,14 +693,41 @@ fn fetch_first_failed_excerpt(
   run_id: Int,
   repo_args: List(String),
 ) -> Option(String) {
-  let args =
-    list.append(
-      ["run", "view", int.to_string(run_id), "--log-failed"],
-      repo_args,
-    )
-  case proc.run("gh", args, repo_dir, gh_timeout_ms, max_gh_log_bytes) {
-    Ok(res) if res.exit_code == 0 -> extract_first_error_excerpt(res.output)
-    _ -> None
+  case run_id <= 0 {
+    True -> None
+    False -> {
+      let args =
+        list.append(
+          ["run", "view", int.to_string(run_id), "--log-failed"],
+          repo_args,
+        )
+      // Use run_prefix so logs exceeding 2 MB still yield a bounded error excerpt instead of dropping all output.
+      case
+        proc.run_prefix("gh", args, repo_dir, gh_timeout_ms, max_gh_log_bytes)
+      {
+        Ok(res) if res.exit_code == 0 -> extract_first_error_excerpt(res.output)
+        _ -> None
+      }
+    }
+  }
+}
+
+fn validate_optional_merge_sha(
+  maybe_sha: Option(String),
+) -> Result(Option(String), String) {
+  case maybe_sha {
+    None -> Ok(None)
+    Some(raw) -> {
+      let clean = string.trim(raw)
+      case clean {
+        "" -> Ok(None)
+        _ ->
+          case is_valid_commit_sha(clean) {
+            True -> Ok(Some(string.lowercase(clean)))
+            False -> Error("Invalid mergeCommit.oid in gh pr view JSON")
+          }
+      }
+    }
   }
 }
 
@@ -623,11 +738,14 @@ fn parse_github_pr_url(raw: String) -> Result(PrTarget, String) {
       case
         parsed.scheme,
         parsed.host,
+        parsed.port,
         parsed.userinfo,
         parsed.query,
         parsed.fragment
       {
-        Some("https"), Some(host), None, None, None ->
+        Some("https"), Some(host), None, None, None, None
+        | Some("https"), Some(host), Some(443), None, None, None
+        ->
           case string.lowercase(host) == "github.com" {
             False ->
               Error(
@@ -652,7 +770,7 @@ fn parse_github_pr_url(raw: String) -> Result(PrTarget, String) {
               }
             }
           }
-        _, _, _, _, _ ->
+        _, _, _, _, _, _ ->
           Error("PR URL must be https://github.com/<owner>/<repo>/pull/<n>")
       }
   }
@@ -739,23 +857,54 @@ fn drop_until_error_line(lines: List(String)) -> List(String) {
   }
 }
 
-fn sanitize_comment_marker(id: String) -> String {
+/// Strictly filters HTML comment marker IDs to `[A-Za-z0-9._:/-]` and collapses
+/// consecutive `-` runs into a single `-` so `-->` / `--!>` can never be formed.
+pub fn sanitize_comment_marker(id: String) -> String {
   id
-  |> string.replace("-->", "")
-  |> string.replace("\r", "")
-  |> string.replace("\n", "")
+  |> string.to_utf_codepoints
+  |> sanitize_marker_loop(False, [])
+  |> list.reverse
+  |> string.concat
 }
 
-fn safe_code_fence(code: String) -> String {
-  let max_ticks = max_backtick_run(code, 0, 0)
-  string.repeat("`", int.max(3, max_ticks + 1))
+fn sanitize_marker_loop(
+  cps: List(UtfCodepoint),
+  prev_dash: Bool,
+  acc: List(String),
+) -> List(String) {
+  case cps {
+    [] -> acc
+    [cp, ..rest] -> {
+      let code = string.utf_codepoint_to_int(cp)
+      let allowed =
+        { code >= 48 && code <= 57 }
+        || { code >= 65 && code <= 90 }
+        || { code >= 97 && code <= 122 }
+        || code == 45
+        || code == 46
+        || code == 47
+        || code == 58
+        || code == 95
+      case allowed, code == 45, prev_dash {
+        False, _, _ -> sanitize_marker_loop(rest, prev_dash, acc)
+        True, True, True -> sanitize_marker_loop(rest, True, acc)
+        True, True, False -> sanitize_marker_loop(rest, True, ["-", ..acc])
+        True, False, _ ->
+          sanitize_marker_loop(rest, False, [
+            string.from_utf_codepoints([cp]),
+            ..acc
+          ])
+      }
+    }
+  }
 }
 
-fn max_backtick_run(rest: String, current: Int, best: Int) -> Int {
-  case string.pop_grapheme(rest) {
-    Error(Nil) -> int.max(current, best)
-    Ok(#("`", tail)) -> max_backtick_run(tail, current + 1, best)
-    Ok(#(_, tail)) -> max_backtick_run(tail, 0, int.max(current, best))
+fn format_gh_failure(cmd: String, exit_code: Int, output: String) -> String {
+  let detail = truncate_error(output)
+  let prefix = cmd <> " failed (exit " <> int.to_string(exit_code) <> ")"
+  case detail {
+    "" -> prefix
+    text -> prefix <> ": " <> text
   }
 }
 
@@ -768,13 +917,18 @@ fn truncate_error(text: String) -> String {
 }
 
 fn truncate_utf8(text: String, max_bytes: Int) -> String {
-  let size = text |> bit_array.from_string |> bit_array.byte_size
-  case size <= max_bytes {
-    True -> text
-    False ->
-      take_within_bytes(text, max_bytes, 0, [])
-      |> list.reverse
-      |> string.concat
+  case max_bytes <= 0 {
+    True -> ""
+    False -> {
+      let size = text |> bit_array.from_string |> bit_array.byte_size
+      case size <= max_bytes {
+        True -> text
+        False ->
+          take_within_bytes(text, max_bytes, 0, [])
+          |> list.reverse
+          |> string.concat
+      }
+    }
   }
 }
 

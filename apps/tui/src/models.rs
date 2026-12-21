@@ -146,6 +146,7 @@ pub struct PostMergeReport {
     pub status: String,
     pub summary: String,
     pub failing_run_name: Option<String>,
+    pub failing_run_url: Option<String>,
     pub error_excerpt: Option<String>,
 }
 

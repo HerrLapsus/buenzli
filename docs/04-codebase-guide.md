@@ -1,6 +1,6 @@
 # buenzli — Living Codebase Guide
 
-> **Last Updated:** Phase 2 Complete (Loopback HTTP+SSE Server + SolidJS Desktop Workbench + Rust `ratatui` TUI)  
+> **Last Updated:** Phase 3 In Progress (GitHub PR Adapter + Basic Post-Merge Check)  
 > **Purpose:** Single-stop map of how `buenzli` works—updated at the end of every milestone so the owner can inspect any subsystem without gating every PR.
 
 ---
@@ -21,21 +21,23 @@
 | `backend/src/buenzli/git.gleam` | Gleam | Isolated `git merge-base` + `git diff --no-ext-diff --no-textconv`, symlink-safe bounded `.buenzli.yml` & `AGENTS.md`/`CLAUDE.md`/`docs/*.md` loader | **Phase 1 Done** |
 | `backend/src/buenzli/github.gleam` | Gleam | Isolated (`INV-03`/`INV-06`) official `gh` CLI adapter: read-only PR loading (`--pr`), explicit confirmed PR comment publishing, and basic post-merge CI status + first error excerpt | **Phase 3 Done** |
 | `backend/src/buenzli/render.gleam` | Gleam | Pure Markdown renderer (verdict, provenance, inline referenced code hunks, hint answers, takeaways, failures) + dry-run summary | **Phase 1 Done** |
-| `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` & `buenzli serve` flag parser and execution pipelines (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`, `--port`) | **Phase 2 Done** |
+| `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review`, `serve`, `post-merge`, and `comment` flag parser & pipelines (`--pr`, `--dry-run`, `--json`, `--require-ready`, `--require-pass`, `--confirm`, `--settle`, `--hint`, `--port`) | **Phase 3 Done** |
 | `backend/src/buenzli/state.gleam` | Gleam | Bounded OTP review state & monitored SSE pub-sub actor (findings, status updates, per-finding chat history) | **Phase 2 Done** |
-| `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, DNS-rebinding & Origin guards, `buenzli serve`) | **Phase 2 Done** |
-| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop workbench (`api.ts`, `App.tsx`, `ReviewLauncher`, `DiffSnippet`, `FindingChat`: filters, cross-model comparison, inline hunks, chat, SSE) | **Phase 2 Done** |
-| `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton (Phase 2) |
-| `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client (`models.rs`, `api.rs`, `app.rs`, `ui.rs`, `main.rs`: SSE live updates, filters, inline hunks, model comparison, chat, launcher, OSC 52 copy) | **Phase 2 Done** |
+| `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, DNS-rebinding & Origin guards, `buenzli serve`, PR review/publish & `/api/post-merge/:target`) | **Phase 3 Done** |
+| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop workbench (`api.ts`, `App.tsx`, `ReviewLauncher`, `DiffSnippet`, `FindingChat`: PR review, basic post-merge check, filters, cross-model comparison, inline hunks, chat, SSE) | **Phase 3 Done** |
+| `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton (Phase 3 next) |
+| `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client (`models.rs`, `api.rs`, `app.rs`, `ui.rs`, `main.rs`: PR review, post-merge modal, SSE live updates, filters, inline hunks, model comparison, chat, launcher, OSC 52 copy) | **Phase 3 Done** |
 
 ---
 
-## 2. End-to-End Data Flow (Phase 2 Complete)
+## 2. End-to-End Data Flow (Phase 3)
 
 ```mermaid
 flowchart LR
-  CLI["buenzli review / serve (cli.gleam)"] --> Git["git.gleam (git diff + .buenzli.yml + AGENTS.md)"]
+  CLI["buenzli review / serve / post-merge / comment (cli.gleam)"] --> Git["git.gleam (git diff + .buenzli.yml + AGENTS.md)"]
+  CLI --> GH["github.gleam (Official gh CLI: PR diff, confirmed comment, post-merge CI)"]
   Git --> Diff["diff.gleam + config.gleam (Pure Hunk & Glob Filter)"]
+  GH --> Diff
   Diff --> Prompt["prompt.gleam (8 Facet + Finding Chat Prompts)"]
   Prompt --> Orch["orchestrator.gleam (Isolated BEAM/OTP Sliding Pool)"]
   Orch -->|"Parallel (Runner, Facet)"| Run["runner.gleam (ToS-Compliant CLIs & HTTPS APIs)"]
@@ -44,6 +46,7 @@ flowchart LR
   Merge --> Out["render.gleam (Markdown + Inline Hunks) / --json"]
   Merge --> State["state.gleam (Bounded OTP Store + Monitored SSE PubSub)"]
   State --> API["server.gleam (Loopback mist HTTP + SSE)"]
+  GH --> API
   API --> GUI["apps/desktop (Tauri v2 + SolidJS)"]
   API --> TUI["apps/tui (Rust ratatui)"]
 ```

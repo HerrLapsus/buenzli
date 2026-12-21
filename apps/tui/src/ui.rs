@@ -792,7 +792,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     frame.render_widget(modal, area);
 }
 
-fn render_post_merge_modal(frame: &mut Frame, app: &App) {
+fn render_post_merge_modal(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(74, 65, frame.area());
     frame.render_widget(Clear, area);
 
@@ -805,7 +805,7 @@ fn render_post_merge_modal(frame: &mut Frame, app: &App) {
             Span::raw(sanitize_terminal_text(&app.post_merge_input)),
         ]),
         Line::from(Span::styled(
-            "Enter: run check  |  Esc: close",
+            "Enter: run check  |  ↑/↓: scroll  |  Esc: close",
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(""),
@@ -853,6 +853,12 @@ fn render_post_merge_modal(frame: &mut Frame, app: &App) {
                 Style::default().fg(Color::Red),
             )));
         }
+        if let Some(url) = &rep.failing_run_url {
+            lines.push(Line::from(Span::styled(
+                format!("Run URL: {}", sanitize_terminal_text(url)),
+                Style::default().fg(Color::Cyan),
+            )));
+        }
         if let Some(excerpt) = &rep.error_excerpt {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -870,12 +876,18 @@ fn render_post_merge_modal(frame: &mut Frame, app: &App) {
         }
     }
 
-    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(" Basic Post-Merge Check ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(SWISS_RED)),
-    );
+    let max_scroll = lines.len().saturating_sub(1) as u16;
+    app.post_merge_scroll = app.post_merge_scroll.min(max_scroll);
+
+    let modal = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.post_merge_scroll, 0))
+        .block(
+            Block::default()
+                .title(" Basic Post-Merge Check ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(SWISS_RED)),
+        );
     frame.render_widget(modal, area);
 }
 

@@ -873,6 +873,96 @@ pub fn github_pr_review_publish_and_post_merge_endpoints_test() {
   pm_resp.status |> should.equal(200)
   string.contains(pm_resp.body, "\"status\":\"passed\"") |> should.be_true
 
+  // Percent-encoded PR URL target on /api/post-merge/:target
+  let encoded_pr_url =
+    uri.percent_encode("https://github.com/HerrLapsus/buenzli/pull/14")
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Get,
+      segments: ["api", "post-merge", encoded_pr_url],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "",
+    ),
+  ).status
+  |> should.equal(200)
+
+  // Upstream gh error paths return 502 (post-merge, PR loader, PR commenter) & missing finding returns 404
+  let failing_gh_cfg =
+    ServerConfig(
+      ..cfg,
+      pr_loader: fn(_dir, _pr) { Error("gh pr view failed") },
+      pr_commenter: fn(_dir, _pr, _body) { Error("gh pr comment failed") },
+      post_merge_checker: fn(_dir, _target) { Error("gh run list failed") },
+    )
+  server.handle_api_request(
+    failing_gh_cfg,
+    store,
+    ApiRequest(
+      method: Get,
+      segments: ["api", "post-merge", "%2314"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "",
+    ),
+  ).status
+  |> should.equal(502)
+
+  server.handle_api_request(
+    failing_gh_cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "reviews"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\"}",
+    ),
+  ).status
+  |> should.equal(502)
+
+  server.handle_api_request(
+    failing_gh_cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: [
+        "api",
+        "reviews",
+        "rev-1",
+        "findings",
+        encoded_fid,
+        "publish",
+      ],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\",\"confirm\":true}",
+    ),
+  ).status
+  |> should.equal(502)
+
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: [
+        "api",
+        "reviews",
+        "rev-1",
+        "findings",
+        "missing-finding-id",
+        "publish",
+      ],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\",\"confirm\":true}",
+    ),
+  ).status
+  |> should.equal(404)
+
   server.handle_api_request(
     cfg,
     store,

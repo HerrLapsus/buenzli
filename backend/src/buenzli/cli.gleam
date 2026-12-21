@@ -131,7 +131,7 @@ pub fn parse_args(args: List(String)) -> Result(Command, String) {
         False -> parse_post_merge_flags(rest)
       }
     ["comment", ..rest] ->
-      case rest == [] || list.any(rest, fn(a) { a == "--help" || a == "-h" }) {
+      case rest == [] {
         True -> Ok(Help)
         False -> parse_comment_flags(rest)
       }
@@ -194,7 +194,16 @@ pub fn help_text() -> String {
   <> "  --timeout <ms>           Per-facet timeout in milliseconds (default: 120000)\n"
   <> "  --json                   Emit structured JSON instead of Markdown\n"
   <> "  --require-ready          Exit 3 if blocked by quality bar, or 2 if any runner/facet fails\n"
-  <> "  --dry-run                Parse diff/config and print review plan without calling runners"
+  <> "  --dry-run                Parse diff/config and print review plan without calling runners\n\n"
+  <> "Post-merge options (basic CI status check after merge via `gh` CLI):\n"
+  <> "  --repo <dir>             Repository path (default: .)\n"
+  <> "  --json                   Emit structured JSON report\n"
+  <> "  --require-pass           Exit 3 on failed CI, 2 on pending/no-runs/not-merged, 0 on pass\n\n"
+  <> "Comment options (explicitly publish a PR comment via `gh` CLI):\n"
+  <> "  --pr <number|url>        Target GitHub PR number or URL (required)\n"
+  <> "  --body <text>            Comment markdown body (required)\n"
+  <> "  --confirm                Explicit confirmation required to publish\n"
+  <> "  --repo <dir>             Repository path (default: .)"
 }
 
 pub fn run(args: List(String)) -> Int {
@@ -718,6 +727,7 @@ fn parse_comment_loop(
               )
           }
       }
+    ["--help", ..] | ["-h", ..] -> Ok(Help)
     ["--confirm", ..rest] -> parse_comment_loop(rest, repo_dir, pr, body, True)
     ["--repo", val, ..rest] ->
       parse_comment_loop(rest, val, pr, body, confirmed)

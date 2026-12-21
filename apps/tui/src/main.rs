@@ -258,6 +258,7 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, client: &ApiClient, tx: &Send
             if app.health.is_some() {
                 app.input_mode = InputMode::PostMergeModal;
                 app.post_merge_error = None;
+                app.post_merge_scroll = 0;
             } else {
                 app.notice = Some("Backend not connected — press R to retry".to_string());
             }
@@ -507,6 +508,18 @@ fn handle_post_merge_key(
     match key.code {
         KeyCode::Esc => {
             app.input_mode = InputMode::Normal;
+        }
+        KeyCode::Down => {
+            app.post_merge_scroll = app.post_merge_scroll.saturating_add(1);
+        }
+        KeyCode::Up => {
+            app.post_merge_scroll = app.post_merge_scroll.saturating_sub(1);
+        }
+        KeyCode::PageDown => {
+            app.post_merge_scroll = app.post_merge_scroll.saturating_add(6);
+        }
+        KeyCode::PageUp => {
+            app.post_merge_scroll = app.post_merge_scroll.saturating_sub(6);
         }
         KeyCode::Backspace => {
             if !app.post_merge_busy {
