@@ -24,6 +24,14 @@
 - **No Embedded Terminal, Worktree Manager, or Auto-PR Builder:** No embedded terminal tabs, automatic git worktree lifecycle management, or agent-built follow-up draft PRs.
 - **No Visual Diagram Renderer or Window Layout Engine:** No auto-generated interactive UML/sequence/flow diagram renderer and no multi-display saved layout presets.
 
+### Revisit Triggers (Architecture Decisions to Re-Evaluate)
+
+| ID | Current Decision | Trigger to Re-Evaluate | Candidate Alternatives |
+| :--- | :--- | :--- | :--- |
+| `REV-01` | Gleam/BEAM backend bundled as a local server/sidecar behind Tauri + `ratatui` (`ADR-0001`) | Phase 3 installer size or startup latency across Windows/macOS/Linux becomes painful for daily use | Burrito single-binary BEAM release, or Gleam JS target |
+| `REV-02` | Independent OTP actor per review facet (`ADR-0002`) | Dogfooding shows excessive latency/token cost on tiny (<50-line) diffs | Auto-bundle lightweight facets (Description + Slop) on small diffs |
+| `REV-03` | Minimal hand-parsed `.buenzli.yml` / config | Config grows beyond simple flat keys/lists or needs layered global + repo + profile merging | Full YAML/TOML schema library |
+
 ---
 
 ## 3. Requirements Backlog (`REQ-*`)

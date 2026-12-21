@@ -84,16 +84,14 @@ buenzli/
 ### Phase 0 — Repository & Skeleton (Completed)
 - Initialize monorepo, Mode C way of working, 3-OS CI, Docker dev container, Gleam starter domain, and Tauri v2 + SolidJS shell.
 
-### Phase 1 — Pure Review Domain, Diff Hunk Extraction & Local Gleam Server
-- Expand Gleam pure domain types (`Facet`, `RunnerId`, `Finding` with multi-source provenance, `CodeSnippet`, `QualityBar`, `ReviewRound`).
-- Parse unified diffs in pure Gleam to extract only the targeted hunks/context snippets referenced by findings (plus `.buenzli.yml` ignore/focus filtering).
-- Expose a local loopback Gleam HTTP/SSE API (`mist` + `wisp`) + non-interactive `buenzli review` CLI output.
+### Phase 1 — Dogfoodable `buenzli review` CLI (Pure Gleam Core + Parallel Facets + Runners)
+- Expand Gleam pure domain types (`Facet`, `RunnerSource`, `Finding`, `QualityBar`, `Verdict`, pure merger) and unified-diff targeted hunk extraction (`diff.gleam` + `.buenzli.yml` filtering).
+- Implement specialist facet prompt builders, strict JSON output decoding, pluggable all-runner adapters (local CLI agents + direct LLM HTTP APIs), and parallel BEAM/OTP facet orchestration.
+- Ship a working `buenzli review` CLI (reading local `git diff` + `AGENTS.md`/`docs/`, rendering inline referenced hunks in Markdown/JSON, supporting `--hint`, `--bar`, `--require-ready`, and round settlement) so **buenzli dogfoods itself on every subsequent PR**.
 
-### Phase 2 — Specialist Facet Orchestrator, Multi-Runner Adapters & Thin Clients
-- Implement Gleam/OTP parallel facet orchestration (Security, Performance, Sloppiness, Architecture, Correctness/Concurrency, Contracts, Tests, Holistic/PR-description check) with repo context ingestion (`AGENTS.md`, `CLAUDE.md`, `docs/`/`specs/`).
-- Implement pluggable runners: local CLI runners (`claude`, `codex`, `gemini`) and direct LLM HTTP APIs, plus cross-model comparison & merging.
-- Build the finding-centric SolidJS view (findings list, inline referenced code hunks, model comparison, per-finding chat, copy-for-agent) and the `apps/tui` (`ratatui`) client against the same API.
-- Add reviewer hints (`--hint`), multi-round settled-finding memory, and quality bar gating.
+### Phase 2 — Local Loopback HTTP/SSE Server, SolidJS Desktop GUI & Rust `ratatui` TUI
+- Expose the Gleam orchestrator over a local loopback HTTP/SSE API (`mist` + `wisp`) with per-finding interactive follow-up chat and finding settlement.
+- Build the finding-centric SolidJS desktop workbench (`apps/desktop`) and the thin Rust `ratatui` TUI client (`apps/tui`) consuming the exact same API.
 
 ### Phase 3 — GitHub Integration, Basic Post-Merge Check & Packaging
 - Load GitHub PR diffs/descriptions (via `gh`/GitHub API) and publish explicitly approved findings as PR comments (private by default).

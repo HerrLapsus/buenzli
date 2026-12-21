@@ -16,8 +16,11 @@ Built from the ground up to run across **Windows, macOS, and Linux** and stay la
 ## Documentation & Specs
 
 - [docs/01-architecture.md](docs/01-architecture.md) — Core architecture, tech stack decisions, repository layout, and phased roadmap
-- [docs/02-requirements-and-backlog.md](docs/02-requirements-and-backlog.md) — Architectural invariants (`INV-*`), explicit non-goals, and traceable requirements (`REQ-*`)
-- [AGENTS.md](AGENTS.md) — Mode C (review-first, learning-focused) AI collaboration guidelines
+- [docs/02-requirements-and-backlog.md](docs/02-requirements-and-backlog.md) — Architectural invariants (`INV-*`), explicit non-goals, revisit triggers (`REV-*`), and traceable requirements (`REQ-*`)
+- [docs/03-review-checklist.md](docs/03-review-checklist.md) — 4-facet adversarial review checklist (Correctness, Security/Invariants, Performance, Sloppiness)
+- [docs/04-codebase-guide.md](docs/04-codebase-guide.md) — Living Codebase Guide (module map, Mermaid data-flow diagram, Gleam patterns index)
+- [docs/adr/](docs/adr/) — Architecture Decision Records
+- [AGENTS.md](AGENTS.md) — Autonomous CI-gated + adversarial-review coworking guidelines
 
 ## Dev Setup
 
