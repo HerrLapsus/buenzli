@@ -25,6 +25,7 @@ import {
   startManagedBackend,
   startReview,
   subscribeReviewEvents,
+  switchRepo,
   updateFindingStatus,
 } from "./api";
 import { DiffSnippet } from "./components/DiffSnippet";
@@ -84,6 +85,14 @@ export default function App() {
   const [postMergeReport, setPostMergeReport] =
     createSignal<PostMergeReport | null>(null);
   const [postMergeError, setPostMergeError] = createSignal<string | null>(null);
+
+  const [showRepoSwitcher, setShowRepoSwitcher] = createSignal(false);
+  const [repoInput, setRepoInput] = createSignal("");
+  const [repoSwitching, setRepoSwitching] = createSignal(false);
+  const [repoSwitchError, setRepoSwitchError] = createSignal<string | null>(
+    null,
+  );
+  let restoredSavedRepo = false;
 
   const [facetFilter, setFacetFilter] = createSignal<string>("all");
   const [modelFilter, setModelFilter] = createSignal<string>("all");
@@ -149,25 +158,77 @@ export default function App() {
     }
   };
 
-  const refreshConnection = async () => {
+  const refreshConnection = async (opts?: {
+    skipUrlSync?: boolean;
+    knownHealth?: HealthResponse;
+  }) => {
     const seq = ++loadSeq;
     activeFetchController?.abort();
     const controller = new AbortController();
     activeFetchController = controller;
     setConnectError(null);
-    await syncTauriBackendUrl();
-    if (seq !== loadSeq) return;
-    try {
-      const [h, cfg, existing] = await Promise.all([
-        fetchHealth(),
-        fetchConfig(),
-        listReviews(),
-      ]);
+    if (!opts?.skipUrlSync) {
+      await syncTauriBackendUrl();
       if (seq !== loadSeq) return;
-      setHealth(h);
+    }
+
+    let savedRepoToRestore: string | null = null;
+    if (!restoredSavedRepo && !opts?.knownHealth) {
+      try {
+        const raw = window.localStorage.getItem("buenzli.lastRepoDir");
+        if (raw && raw.trim()) {
+          savedRepoToRestore = raw.trim();
+        }
+      } catch {
+        savedRepoToRestore = null;
+      }
+    }
+
+    try {
+      let h: HealthResponse;
+      let cfg: ConfigResponse;
+      let existing: ReviewSummary[];
+
+      if (opts?.knownHealth) {
+        h = opts.knownHealth;
+        setHealth(h);
+        [cfg, existing] = await Promise.all([fetchConfig(), listReviews()]);
+      } else if (savedRepoToRestore) {
+        h = await fetchHealth();
+        if (seq !== loadSeq) return;
+        restoredSavedRepo = true;
+        setHealth(h);
+        if (savedRepoToRestore !== h.repo_dir) {
+          try {
+            const switched = await switchRepo(savedRepoToRestore);
+            if (seq !== loadSeq) return;
+            h = { ...h, repo: switched.repo, repo_dir: switched.repo_dir };
+            setHealth(h);
+          } catch {
+            // Saved repo moved/invalid — stay on backend default cleanly
+          }
+        }
+        [cfg, existing] = await Promise.all([fetchConfig(), listReviews()]);
+      } else {
+        [h, cfg, existing] = await Promise.all([
+          fetchHealth(),
+          fetchConfig(),
+          listReviews(),
+        ]);
+        if (seq !== loadSeq) return;
+        restoredSavedRepo = true;
+        setHealth(h);
+      }
+
+      if (seq !== loadSeq) return;
       setConfig(cfg);
       setReviews(existing);
-      if (!reviewStore.review && existing.length > 0) {
+      if (h.repo_dir && !showRepoSwitcher()) {
+        setRepoInput(h.repo_dir);
+      }
+      if (opts?.knownHealth) {
+        setShowLauncher(true);
+      } else if (!reviewStore.review && existing.length > 0) {
         const latest = await fetchReview(existing[0].id, controller.signal);
         if (seq !== loadSeq || reviewStore.review) return;
         setReviewStore("review", reconcile(latest, { key: "id" }));
@@ -177,10 +238,14 @@ export default function App() {
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (seq !== loadSeq) return;
-      setHealth(null);
-      setConnectError(
-        toErrorMessage(err, "Unable to reach buenzli backend"),
-      );
+      const msg = toErrorMessage(err, "Unable to reach buenzli backend");
+      if (health()) {
+        // Backend is alive (e.g. repo config error) — keep topbar repo switcher accessible
+        setRepoSwitchError(msg);
+        setShowRepoSwitcher(true);
+      } else {
+        setConnectError(msg);
+      }
     }
   };
 
@@ -192,7 +257,7 @@ export default function App() {
       if (status.api_url) {
         setApiBaseUrl(setApiBase(status.api_url));
       }
-      await refreshConnection();
+      await refreshConnection({ skipUrlSync: true });
     } catch (err) {
       setConnectError(toErrorMessage(err, "Failed to start local backend"));
     } finally {
@@ -206,7 +271,7 @@ export default function App() {
       if (status && !status.reachable && (status.starting || status.auto_start)) {
         await handleStartLocalBackend();
       } else {
-        await refreshConnection();
+        await refreshConnection({ skipUrlSync: true });
       }
     })();
   });
@@ -524,6 +589,44 @@ export default function App() {
     }
   };
 
+  const handleSwitchRepo = async (e: Event) => {
+    e.preventDefault();
+    const targetPath = repoInput().trim();
+    if (!targetPath || repoSwitching()) return;
+    setRepoSwitching(true);
+    setRepoSwitchError(null);
+    try {
+      const res = await switchRepo(targetPath);
+      try {
+        window.localStorage.setItem("buenzli.lastRepoDir", res.repo_dir);
+      } catch {
+        // Ignore storage restrictions
+      }
+      // Clear repo-scoped UI state from the previous repository
+      setReviewStore("review", null);
+      setSelectedFindingId(null);
+      setPostMergeReport(null);
+      setPostMergeError(null);
+      setLauncherError(null);
+      setShowRepoSwitcher(false);
+      const prev = health();
+      const updatedHealth: HealthResponse | undefined = prev
+        ? { ...prev, repo: res.repo, repo_dir: res.repo_dir }
+        : undefined;
+      await refreshConnection({
+        skipUrlSync: true,
+        knownHealth: updatedHealth,
+      });
+      flashNotice(`Switched repository to ${res.repo}`);
+    } catch (err) {
+      setRepoSwitchError(
+        toErrorMessage(err, "Failed to switch repository directory"),
+      );
+    } finally {
+      setRepoSwitching(false);
+    }
+  };
+
   const handlePostMergeCheck = async (e: Event) => {
     e.preventDefault();
     const target = postMergeTarget().trim();
@@ -559,9 +662,18 @@ export default function App() {
           <span class="badge">buenzli</span>
           <Show when={health()}>
             {(h) => (
-              <span class="repo-pill" title={`Backend v${h().version}`}>
-                {h().repo}
-              </span>
+              <button
+                type="button"
+                class="repo-pill repo-pill-btn"
+                title={`Switch repository (${h().repo_dir ?? h().repo}) · Backend v${h().version}`}
+                onClick={() => {
+                  setRepoInput(h().repo_dir ?? "");
+                  setRepoSwitchError(null);
+                  setShowRepoSwitcher((v) => !v);
+                }}
+              >
+                {h().repo} ▾
+              </button>
             )}
           </Show>
           <span
@@ -680,6 +792,41 @@ export default function App() {
               Retry Connection
             </button>
           </div>
+        </section>
+      </Show>
+
+      <Show when={showRepoSwitcher() && health()}>
+        <section class="post-merge-panel">
+          <form class="post-merge-form" onSubmit={handleSwitchRepo}>
+            <input
+              type="text"
+              value={repoInput()}
+              onInput={(e) => setRepoInput(e.currentTarget.value)}
+              placeholder="Local git repository path (e.g. C:\code\my-repo or /home/user/my-repo)…"
+              required
+            />
+            <button
+              type="submit"
+              class="btn btn-primary"
+              disabled={repoSwitching() || repoInput().trim().length === 0}
+            >
+              {repoSwitching() ? "Switching…" : "Open Repo"}
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onClick={() => setShowRepoSwitcher(false)}
+            >
+              Cancel
+            </button>
+          </form>
+          <Show when={repoSwitchError()}>
+            {(err) => (
+              <p class="inline-error" role="alert">
+                {err()}
+              </p>
+            )}
+          </Show>
         </section>
       </Show>
 

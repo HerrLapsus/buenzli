@@ -2,6 +2,7 @@ export interface HealthResponse {
   status: string;
   version: string;
   repo: string;
+  repo_dir?: string;
 }
 
 export interface RunnerCatalogEntry {
@@ -17,6 +18,7 @@ export type Severity = "critical" | "major" | "minor" | "nit";
 
 export interface ConfigResponse {
   repo: string;
+  repo_dir?: string;
   default_bar: QualityBar;
   default_facets: string[];
   default_hints: string[];

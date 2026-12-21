@@ -28,6 +28,7 @@ import gleam/option.{None, Some}
 import gleam/string
 import gleam/uri
 import gleeunit/should
+import simplifile
 
 const sample_diff =
   "diff --git a/src/auth.gleam b/src/auth.gleam
@@ -78,6 +79,15 @@ fn test_server_config() -> ServerConfig {
     repo_dir: "/tmp/buenzli-test-repo",
     port: 4800,
     version: "0.1.0",
+    repo_validator: fn(raw) {
+      let clean = string.trim(raw)
+      case
+        clean == "" || string.contains(clean, "\u{0000}") || clean == "/missing"
+      {
+        True -> Error("Invalid repository directory")
+        False -> Ok(clean)
+      }
+    },
     diff_loader: fn(_dir, _base, _committed) { Ok(sample_diff) },
     pr_loader: fn(_dir, _pr) {
       Ok(PrContext(
@@ -114,8 +124,10 @@ fn test_server_config() -> ServerConfig {
     config_loader: fn(_dir) { Ok(config.default()) },
     context_loader: fn(_dir) { [] },
     catalog_loader: stub_catalog,
-    executor: fn(_spec, _facet, _prompt, _timeout_ms) { Ok(sample_facet_json) },
-    chat_executor: fn(_spec, prompt_text) {
+    executor: fn(_dir, _spec, _facet, _prompt, _timeout_ms) {
+      Ok(sample_facet_json)
+    },
+    chat_executor: fn(_dir, _spec, prompt_text) {
       case string.contains(prompt_text, "Debug token binding") {
         True -> Ok("Use constant-time comparison and avoid storing raw tokens.")
         False -> Error("Missing finding context in chat prompt")
@@ -125,7 +137,7 @@ fn test_server_config() -> ServerConfig {
 }
 
 fn failing_chat_config() -> ServerConfig {
-  ServerConfig(..test_server_config(), chat_executor: fn(_spec, _prompt) {
+  ServerConfig(..test_server_config(), chat_executor: fn(_dir, _spec, _prompt) {
     Error("API 503 unavailable")
   })
 }
@@ -304,6 +316,265 @@ pub fn config_endpoint_and_repo_label_windows_test() {
   // Trailing slash / backslash handling for Windows & POSIX paths
   server.repo_label("/home/dev/buenzli/") |> should.equal("buenzli")
   server.repo_label("C:\\Users\\dev\\buenzli\\") |> should.equal("buenzli")
+}
+
+pub fn validate_repo_dir_checks_real_filesystem_and_control_chars_test() {
+  // Cross-platform absolute path detection (POSIX + Windows drive-rooted + UNC)
+  server.is_absolute_path("/repos/buenzli") |> should.be_true
+  server.is_absolute_path("C:\\Users\\dev\\buenzli") |> should.be_true
+  server.is_absolute_path("d:/work/buenzli") |> should.be_true
+  server.is_absolute_path("\\\\server\\share\\buenzli") |> should.be_true
+  server.is_absolute_path(".") |> should.be_false
+  server.is_absolute_path("../backend") |> should.be_false
+  server.is_absolute_path("C:relative\\path") |> should.be_false
+
+  // Reject empty, whitespace, control chars, relative paths, missing dirs, and regular files
+  server.validate_repo_dir("") |> should.be_error
+  server.validate_repo_dir("   ") |> should.be_error
+  server.validate_repo_dir(".") |> should.be_error
+  server.validate_repo_dir("../backend") |> should.be_error
+  server.validate_repo_dir("C:relative") |> should.be_error
+  server.validate_repo_dir("/tmp/bad\u{0000}dir") |> should.be_error
+  server.validate_repo_dir("/tmp/bad\ndir") |> should.be_error
+
+  let assert Ok(cwd) = simplifile.current_directory()
+  server.validate_repo_dir(cwd) |> should.equal(Ok(cwd))
+  server.validate_repo_dir(cwd <> "/nonexistent-buenzli-dir-xyz")
+  |> should.be_error
+  server.validate_repo_dir(cwd <> "/gleam.toml") |> should.be_error
+}
+
+pub fn repo_switch_propagates_to_new_ops_and_isolates_prior_reviews_test() {
+  let assert Ok(store) = state.start()
+  let recorded = process.new_subject()
+  let base_cfg = test_server_config()
+  let cfg =
+    ServerConfig(
+      ..base_cfg,
+      repo_dir: "/repos/repo-a",
+      config_loader: fn(dir) {
+        case dir {
+          "/repos/broken-cfg" -> Error("malformed .buenzli.yml")
+          _ -> {
+            process.send(recorded, #("config", dir))
+            Ok(config.default())
+          }
+        }
+      },
+      diff_loader: fn(dir, _base, _committed) {
+        process.send(recorded, #("diff", dir))
+        Ok(sample_diff)
+      },
+      context_loader: fn(dir) {
+        process.send(recorded, #("context", dir))
+        []
+      },
+      executor: fn(dir, _spec, _facet, _prompt, _timeout_ms) {
+        process.send(recorded, #("exec", dir))
+        Ok(sample_facet_json)
+      },
+      chat_executor: fn(dir, _spec, _prompt) {
+        process.send(recorded, #("chat", dir))
+        Ok("reply from " <> dir)
+      },
+      pr_commenter: fn(dir, _pr, _body) {
+        process.send(recorded, #("publish", dir))
+        Ok("https://github.com/org/" <> dir <> "/pull/14#issuecomment-1")
+      },
+      post_merge_checker: fn(dir, _target) {
+        process.send(recorded, #("post_merge", dir))
+        Ok(
+          PostMergeReport(
+            target: "#14",
+            commit_sha: Some("2621738"),
+            status: PostMergePassed,
+            summary: "passed for " <> dir,
+            failing_run_name: None,
+            failing_run_url: None,
+            error_excerpt: None,
+            runs: [],
+          ),
+        )
+      },
+    )
+
+  // 1. Start a review in repo-a and wait for completion
+  let start_a =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: ["api", "reviews"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"base_ref\":\"main\",\"facets\":[\"security\"],\"runners\":[\"claude\"]}",
+      ),
+    )
+  start_a.status |> should.equal(202)
+  let assert Ok(rev_a) = wait_for_non_running(store, "rev-1", 20)
+  let assert [finding_a] = rev_a.findings
+  let encoded_fid_a = uri.percent_encode(finding_a.id)
+
+  // 2. Reject malformed JSON (400), foreign Origin (403), and broken .buenzli.yml (400)
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "repo"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{bad json",
+    ),
+  ).status
+  |> should.equal(400)
+
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "repo"],
+      hosts: ["127.0.0.1:4800"],
+      origins: ["https://evil.example"],
+      body: "{\"path\":\"/repos/repo-b\"}",
+    ),
+  ).status
+  |> should.equal(403)
+
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "repo"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"path\":\"/repos/broken-cfg\"}",
+    ),
+  ).status
+  |> should.equal(400)
+  // Broken switch must not mutate active repo
+  state.get_repo_dir(store, cfg.repo_dir) |> should.equal("/repos/repo-a")
+
+  // 3. Switch active repo to repo-b
+  let sw =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: ["api", "repo"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"path\":\"/repos/repo-b\"}",
+      ),
+    )
+  sw.status |> should.equal(200)
+  string.contains(sw.body, "\"repo\":\"repo-b\"") |> should.be_true
+
+  // Drain repo-a recorded calls before verifying repo-b & isolation
+  let _ = drain_messages(recorded, [])
+
+  // 4. New config, post-merge, and review calls use repo-b
+  let cfg_resp =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Get,
+        segments: ["api", "config"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "",
+      ),
+    )
+  cfg_resp.status |> should.equal(200)
+  string.contains(cfg_resp.body, "\"repo\":\"repo-b\"") |> should.be_true
+
+  let pm_resp =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Get,
+        segments: ["api", "post-merge", "%2314"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "",
+      ),
+    )
+  pm_resp.status |> should.equal(200)
+  string.contains(pm_resp.body, "passed for /repos/repo-b") |> should.be_true
+
+  let start_b =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: ["api", "reviews"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"base_ref\":\"main\",\"facets\":[\"security\"],\"runners\":[\"claude\"]}",
+      ),
+    )
+  start_b.status |> should.equal(202)
+  let assert Ok(_) = wait_for_non_running(store, "rev-2", 20)
+
+  // 5. Chat & publish on prior repo-a review MUST still execute against repo-a (not repo-b!)
+  let chat_a =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: [
+          "api",
+          "reviews",
+          "rev-1",
+          "findings",
+          encoded_fid_a,
+          "chat",
+        ],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"message\":\"Check this\"}",
+      ),
+    )
+  chat_a.status |> should.equal(200)
+  string.contains(chat_a.body, "reply from /repos/repo-a") |> should.be_true
+
+  let pub_a =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: [
+          "api",
+          "reviews",
+          "rev-1",
+          "findings",
+          encoded_fid_a,
+          "publish",
+        ],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"pr\":\"#14\",\"confirm\":true}",
+      ),
+    )
+  pub_a.status |> should.equal(200)
+
+  let events = drain_messages(recorded, [])
+  list.contains(events, #("config", "/repos/repo-b")) |> should.be_true
+  list.contains(events, #("diff", "/repos/repo-b")) |> should.be_true
+  list.contains(events, #("context", "/repos/repo-b")) |> should.be_true
+  list.contains(events, #("exec", "/repos/repo-b")) |> should.be_true
+  list.contains(events, #("post_merge", "/repos/repo-b")) |> should.be_true
+  list.contains(events, #("chat", "/repos/repo-a")) |> should.be_true
+  list.contains(events, #("publish", "/repos/repo-a")) |> should.be_true
 }
 
 pub fn review_lifecycle_percent_encoded_finding_id_and_chat_test() {
@@ -567,6 +838,7 @@ pub fn bounded_state_caps_and_subscriber_monitor_cleanup_test() {
   let assert Ok(store) = state.start()
   let params =
     NewReviewParams(
+      repo_dir: "/tmp/buenzli-test-repo",
       base_ref: "main",
       committed_only: False,
       bar: Strict,
@@ -1039,6 +1311,13 @@ pub fn finding_chat_prompt_fences_all_untrusted_fields_within_cli_budget_test() 
   // Worst-case chat prompt MUST fit inside runner's 24,000-byte CLI prompt limit
   let prompt_bytes = text |> bit_array.from_string |> bit_array.byte_size
   { prompt_bytes < 24_000 } |> should.be_true
+}
+
+fn drain_messages(subj: process.Subject(a), acc: List(a)) -> List(a) {
+  case process.receive(subj, 10) {
+    Ok(msg) -> drain_messages(subj, [msg, ..acc])
+    Error(Nil) -> list.reverse(acc)
+  }
 }
 
 fn seq(from: Int, to: Int) -> List(Int) {

@@ -1,4 +1,4 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal, on } from "solid-js";
 import type { ConfigResponse, QualityBar, StartReviewPayload } from "../types";
 
 interface ReviewLauncherProps {
@@ -30,6 +30,18 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
   const [customRunner, setCustomRunner] = createSignal("");
   const [extraHintsText, setExtraHintsText] = createSignal("");
   const [includeSettled, setIncludeSettled] = createSignal(true);
+
+  // Sync launcher defaults whenever the active repository changes
+  createEffect(
+    on(
+      () => props.config.repo_dir ?? props.config.repo,
+      () => {
+        setBar(props.config.default_bar);
+        setSelectedFacets([...props.config.default_facets]);
+      },
+      { defer: true },
+    ),
+  );
 
   const toggleFacet = (facet: string) => {
     const current = selectedFacets();

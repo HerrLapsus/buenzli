@@ -900,3 +900,13 @@ textarea {
   color: #ffb2af;
   font-size: 0.82rem;
 }
+
+.repo-pill-btn {
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.repo-pill-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}

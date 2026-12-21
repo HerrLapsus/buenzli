@@ -34,12 +34,14 @@ import gleam/string
 import gleam/string_tree
 import gleam/uri
 import mist.{type Connection, type ResponseData}
+import simplifile
 
 pub type ServerConfig {
   ServerConfig(
     repo_dir: String,
     port: Int,
     version: String,
+    repo_validator: fn(String) -> Result(String, String),
     diff_loader: fn(String, String, Bool) -> Result(String, String),
     pr_loader: fn(String, PrTarget) -> Result(PrContext, String),
     pr_commenter: fn(String, PrTarget, String) -> Result(String, String),
@@ -48,8 +50,9 @@ pub type ServerConfig {
     config_loader: fn(String) -> Result(Config, String),
     context_loader: fn(String) -> List(ContextDoc),
     catalog_loader: fn() -> List(RunnerCatalogEntry),
-    executor: fn(RunnerSpec, Facet, String, Int) -> Result(String, String),
-    chat_executor: fn(RunnerSpec, String) -> Result(String, String),
+    executor: fn(String, RunnerSpec, Facet, String, Int) ->
+      Result(String, String),
+    chat_executor: fn(String, RunnerSpec, String) -> Result(String, String),
   )
 }
 
@@ -115,6 +118,60 @@ const chat_timeout_ms = 90_000
 
 const sse_heartbeat_ms = 15_000
 
+fn has_control_char(text: String) -> Bool {
+  text
+  |> string.to_utf_codepoints
+  |> list.any(fn(cp) {
+    let code = string.utf_codepoint_to_int(cp)
+    code < 32 || code == 127
+  })
+}
+
+fn is_ascii_letter(cp: UtfCodepoint) -> Bool {
+  let code = string.utf_codepoint_to_int(cp)
+  { code >= 65 && code <= 90 } || { code >= 97 && code <= 122 }
+}
+
+/// Cross-platform absolute path check supporting POSIX (`/path`),
+/// Windows drive-rooted (`C:\path`, `C:/path`), and Windows UNC (`\\server\share`) paths.
+pub fn is_absolute_path(path: String) -> Bool {
+  case filepath.is_absolute(path) || string.starts_with(path, "\\\\") {
+    True -> True
+    False ->
+      case string.to_utf_codepoints(path) {
+        [drive, colon, sep, ..] -> {
+          let colon_code = string.utf_codepoint_to_int(colon)
+          let sep_code = string.utf_codepoint_to_int(sep)
+          is_ascii_letter(drive)
+          && colon_code == 58
+          && { sep_code == 47 || sep_code == 92 }
+        }
+        _ -> False
+      }
+  }
+}
+
+pub fn validate_repo_dir(raw_path: String) -> Result(String, String) {
+  let clean = string.trim(raw_path)
+  case clean == "" || has_control_char(clean) {
+    True ->
+      Error("Repository path cannot be empty or contain control characters")
+    False ->
+      case is_absolute_path(clean) {
+        False -> Error("Repository path must be an absolute directory path")
+        True ->
+          case simplifile.is_directory(clean) {
+            Ok(True) -> Ok(clean)
+            _ ->
+              Error(
+                "Repository path does not exist or is not a directory: "
+                <> clean,
+              )
+          }
+      }
+  }
+}
+
 pub fn default_config(
   repo_dir: String,
   port: Int,
@@ -124,6 +181,7 @@ pub fn default_config(
     repo_dir: repo_dir,
     port: port,
     version: version,
+    repo_validator: validate_repo_dir,
     diff_loader: git.load_diff,
     pr_loader: github.load_pr,
     pr_commenter: github.post_pr_comment,
@@ -131,15 +189,15 @@ pub fn default_config(
     config_loader: git.load_repo_config,
     context_loader: git.load_context_docs,
     catalog_loader: runner.catalog,
-    executor: fn(spec, facet, prompt_text, timeout_ms) {
+    executor: fn(active_repo, spec, facet, prompt_text, timeout_ms) {
       let inner_timeout = case timeout_ms > 1500 {
         True -> timeout_ms - 500
         False -> timeout_ms
       }
-      runner.execute(spec, facet, prompt_text, repo_dir, inner_timeout)
+      runner.execute(spec, facet, prompt_text, active_repo, inner_timeout)
     },
-    chat_executor: fn(spec, prompt_text) {
-      runner.execute(spec, Holistic, prompt_text, repo_dir, chat_timeout_ms)
+    chat_executor: fn(active_repo, spec, prompt_text) {
+      runner.execute(spec, Holistic, prompt_text, active_repo, chat_timeout_ms)
     },
   )
 }
@@ -243,8 +301,9 @@ fn route_api_request(
   case method, segments {
     Options, ["api", ..] ->
       ApiResponse(status: 204, headers: cors_headers, body: "")
-    Get, ["api", "health"] -> handle_health(cfg, cors_headers)
-    Get, ["api", "config"] -> handle_config(cfg, cors_headers)
+    Get, ["api", "health"] -> handle_health(cfg, store, cors_headers)
+    Get, ["api", "config"] -> handle_config(cfg, store, cors_headers)
+    Post, ["api", "repo"] -> handle_switch_repo(cfg, store, body, cors_headers)
     Get, ["api", "reviews"] -> handle_list_reviews(store, cors_headers)
     Post, ["api", "reviews"] ->
       handle_start_review(cfg, store, body, cors_headers)
@@ -266,7 +325,7 @@ fn route_api_request(
         cors_headers,
       )
     Get, ["api", "post-merge", target] ->
-      handle_post_merge_check(cfg, target, cors_headers)
+      handle_post_merge_check(cfg, store, target, cors_headers)
     _, _ -> json_error(404, "Endpoint not found", cors_headers)
   }
 }
@@ -545,25 +604,77 @@ fn decode_segments(raw_segments: List(String)) -> Result(List(String), String) {
   })
 }
 
+fn active_repo_dir(cfg: ServerConfig, store: Store) -> String {
+  state.get_repo_dir(store, cfg.repo_dir)
+}
+
 fn handle_health(
   cfg: ServerConfig,
+  store: Store,
   cors_headers: List(#(String, String)),
 ) -> ApiResponse {
+  let repo_dir = active_repo_dir(cfg, store)
   let body =
     json.object([
       #("status", json.string("ok")),
       #("version", json.string(cfg.version)),
-      #("repo", json.string(repo_label(cfg.repo_dir))),
+      #("repo", json.string(repo_label(repo_dir))),
+      #("repo_dir", json.string(repo_dir)),
     ])
     |> json.to_string
   json_ok(200, body, cors_headers)
 }
 
-fn handle_config(
+fn handle_switch_repo(
   cfg: ServerConfig,
+  store: Store,
+  raw_body: String,
   cors_headers: List(#(String, String)),
 ) -> ApiResponse {
-  case cfg.config_loader(cfg.repo_dir) {
+  let decoder = {
+    use path <- decode.field("path", decode.string)
+    decode.success(path)
+  }
+  case json.parse(raw_body, decoder) {
+    Error(err) ->
+      json_error(
+        400,
+        "Invalid repo switch payload: " <> string.inspect(err),
+        cors_headers,
+      )
+    Ok(raw_path) ->
+      case cfg.repo_validator(raw_path) {
+        Error(err) -> json_error(400, err, cors_headers)
+        Ok(valid_path) ->
+          case cfg.config_loader(valid_path) {
+            Error(err) ->
+              json_error(
+                400,
+                "Invalid repository config (.buenzli.yml): " <> err,
+                cors_headers,
+              )
+            Ok(_) -> {
+              state.set_repo_dir(store, valid_path)
+              let body =
+                json.object([
+                  #("repo", json.string(repo_label(valid_path))),
+                  #("repo_dir", json.string(valid_path)),
+                ])
+                |> json.to_string
+              json_ok(200, body, cors_headers)
+            }
+          }
+      }
+  }
+}
+
+fn handle_config(
+  cfg: ServerConfig,
+  store: Store,
+  cors_headers: List(#(String, String)),
+) -> ApiResponse {
+  let repo_dir = active_repo_dir(cfg, store)
+  case cfg.config_loader(repo_dir) {
     Error(err) ->
       json_error(500, "Failed to load repo config: " <> err, cors_headers)
     Ok(repo_cfg) -> {
@@ -571,7 +682,8 @@ fn handle_config(
       let runners_catalog = cfg.catalog_loader()
       let body =
         json.object([
-          #("repo", json.string(repo_label(cfg.repo_dir))),
+          #("repo", json.string(repo_label(repo_dir))),
+          #("repo_dir", json.string(repo_dir)),
           #("default_bar", json.string(review.bar_label(repo_cfg.bar))),
           #(
             "default_facets",
@@ -660,8 +772,9 @@ fn handle_start_review(
         "Invalid review request JSON: " <> string.inspect(err),
         cors_headers,
       )
-    Ok(input) ->
-      case validate_and_resolve_start(cfg, input) {
+    Ok(input) -> {
+      let repo_dir = active_repo_dir(cfg, store)
+      case validate_and_resolve_start(cfg, repo_dir, input) {
         Error(#(status, msg)) -> json_error(status, msg, cors_headers)
         Ok(#(
           repo_cfg,
@@ -684,6 +797,7 @@ fn handle_start_review(
             state.create_review(
               store,
               NewReviewParams(
+                repo_dir: repo_dir,
                 base_ref: display_base,
                 committed_only: effective_committed,
                 bar: bar,
@@ -701,6 +815,7 @@ fn handle_start_review(
                 process.spawn_unlinked(fn() {
                   run_background_review(
                     cfg,
+                    repo_dir,
                     store,
                     record,
                     repo_cfg,
@@ -727,11 +842,13 @@ fn handle_start_review(
           }
         }
       }
+    }
   }
 }
 
 fn validate_and_resolve_start(
   cfg: ServerConfig,
+  repo_dir: String,
   input: StartReviewInput,
 ) -> Result(
   #(
@@ -767,7 +884,7 @@ fn validate_and_resolve_start(
   case pr_ref_res {
     Error(err) -> Error(err)
     Ok(pr_opt) ->
-      case cfg.config_loader(cfg.repo_dir) {
+      case cfg.config_loader(repo_dir) {
         Error(err) -> Error(#(500, "Failed to load repo config: " <> err))
         Ok(repo_cfg) ->
           case parse_optional_bar(input.bar, repo_cfg.bar) {
@@ -781,7 +898,7 @@ fn validate_and_resolve_start(
                     Ok(runners) -> {
                       let loaded_source = case pr_opt {
                         Some(pr) ->
-                          case cfg.pr_loader(cfg.repo_dir, pr) {
+                          case cfg.pr_loader(repo_dir, pr) {
                             Error(err) -> Error(#(502, err))
                             Ok(pr_ctx) ->
                               Ok(#(
@@ -798,7 +915,7 @@ fn validate_and_resolve_start(
                             Ok(clean_ref) ->
                               case
                                 cfg.diff_loader(
-                                  cfg.repo_dir,
+                                  repo_dir,
                                   clean_ref,
                                   input.committed_only,
                                 )
@@ -874,6 +991,7 @@ fn validate_and_resolve_start(
 
 fn run_background_review(
   cfg: ServerConfig,
+  repo_dir: String,
   store: Store,
   record: ReviewRecord,
   repo_cfg: Config,
@@ -902,7 +1020,7 @@ fn run_background_review(
       state.complete_review(store, record.id, empty, dict.new(), settled_ids)
     }
     _ -> {
-      let context_docs = cfg.context_loader(cfg.repo_dir)
+      let context_docs = cfg.context_loader(repo_dir)
       let orch_cfg =
         OrchestratorConfig(
           facets: facets,
@@ -929,7 +1047,7 @@ fn run_background_review(
             ))
           },
           fn(spec, facet, prompt_text) {
-            cfg.executor(spec, facet, prompt_text, timeout_ms)
+            cfg.executor(repo_dir, spec, facet, prompt_text, timeout_ms)
           },
           fn(event) { state.record_progress(store, record.id, event) },
         )
@@ -1034,7 +1152,7 @@ fn handle_finding_chat(
                       chat_ctx.history,
                       clean_msg,
                     )
-                  case cfg.chat_executor(spec, chat_prompt) {
+                  case cfg.chat_executor(chat_ctx.repo_dir, spec, chat_prompt) {
                     Error(err) ->
                       json_error(
                         502,
@@ -1117,7 +1235,7 @@ fn handle_publish_finding(
             Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
             Ok(ctx) -> {
               let body = github.format_finding_comment(ctx.finding, ctx.snippet)
-              case cfg.pr_commenter(cfg.repo_dir, pr_target, body) {
+              case cfg.pr_commenter(ctx.repo_dir, pr_target, body) {
                 Error(err) ->
                   json_error(
                     502,
@@ -1144,13 +1262,15 @@ fn handle_publish_finding(
 
 fn handle_post_merge_check(
   cfg: ServerConfig,
+  store: Store,
   raw_target: String,
   cors_headers: List(#(String, String)),
 ) -> ApiResponse {
   case github.parse_post_merge_target(raw_target) {
     Error(err) -> json_error(400, err, cors_headers)
-    Ok(target) ->
-      case cfg.post_merge_checker(cfg.repo_dir, target) {
+    Ok(target) -> {
+      let repo_dir = active_repo_dir(cfg, store)
+      case cfg.post_merge_checker(repo_dir, target) {
         Error(err) ->
           json_error(502, "Post-merge check failed: " <> err, cors_headers)
         Ok(report) ->
@@ -1160,6 +1280,7 @@ fn handle_post_merge_check(
             cors_headers,
           )
       }
+    }
   }
 }
 
