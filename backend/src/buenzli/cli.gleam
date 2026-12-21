@@ -2,6 +2,7 @@ import buenzli/codec
 import buenzli/config
 import buenzli/diff
 import buenzli/git
+import buenzli/github.{type PostMergeTarget, type PrTarget}
 import buenzli/orchestrator.{OrchestratorConfig}
 import buenzli/prompt.{PromptInput}
 import buenzli/render
@@ -12,6 +13,7 @@ import buenzli/runner.{type RunnerSpec, ClaudeCli}
 import buenzli/server
 import gleam/int
 import gleam/io
+import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/set
@@ -21,6 +23,7 @@ pub type ReviewOptions {
   ReviewOptions(
     repo_dir: String,
     base_ref: String,
+    pr_target: Option(PrTarget),
     committed_only: Bool,
     facets: Option(List(Facet)),
     runners: List(RunnerSpec),
@@ -41,11 +44,31 @@ pub type ServeOptions {
   ServeOptions(repo_dir: String, port: Int)
 }
 
+pub type PostMergeOptions {
+  PostMergeOptions(
+    repo_dir: String,
+    target: PostMergeTarget,
+    json_output: Bool,
+    require_pass: Bool,
+  )
+}
+
+pub type CommentOptions {
+  CommentOptions(
+    repo_dir: String,
+    pr_target: PrTarget,
+    body: String,
+    confirmed: Bool,
+  )
+}
+
 pub type Command {
   Help
   Version
   Review(ReviewOptions)
   Serve(ServeOptions)
+  PostMerge(PostMergeOptions)
+  Comment(CommentOptions)
 }
 
 pub const app_version = "0.1.0"
@@ -62,6 +85,7 @@ pub fn default_review_options() -> ReviewOptions {
   ReviewOptions(
     repo_dir: ".",
     base_ref: "main",
+    pr_target: None,
     committed_only: False,
     facets: None,
     runners: [ClaudeCli(None)],
@@ -101,6 +125,16 @@ pub fn parse_args(args: List(String)) -> Result(Command, String) {
             Error(err) -> Error(err)
           }
       }
+    ["post-merge", ..rest] ->
+      case rest == [] || list.any(rest, fn(a) { a == "--help" || a == "-h" }) {
+        True -> Ok(Help)
+        False -> parse_post_merge_flags(rest)
+      }
+    ["comment", ..rest] ->
+      case rest == [] || list.any(rest, fn(a) { a == "--help" || a == "-h" }) {
+        True -> Ok(Help)
+        False -> parse_comment_flags(rest)
+      }
     [other, ..] ->
       Error("Unknown command '" <> other <> "'. Run `buenzli help` for usage.")
   }
@@ -118,6 +152,18 @@ pub fn exit_code_for(
   }
 }
 
+pub fn post_merge_exit_code(
+  require_pass: Bool,
+  status: github.PostMergeStatus,
+) -> Int {
+  case require_pass, status {
+    False, _ -> 0
+    True, github.PostMergePassed -> 0
+    True, github.PostMergeFailed -> 3
+    True, _ -> 2
+  }
+}
+
 pub fn help_text() -> String {
   "buenzli "
   <> app_version
@@ -125,6 +171,8 @@ pub fn help_text() -> String {
   <> "Usage:\n"
   <> "  buenzli review [options]\n"
   <> "  buenzli serve [--repo <dir>] [--port <port>]\n"
+  <> "  buenzli post-merge <pr-number|pr-url|sha> [--repo <dir>] [--json] [--require-pass]\n"
+  <> "  buenzli comment --pr <number|url> --body <text> --confirm [--repo <dir>]\n"
   <> "  buenzli help\n"
   <> "  buenzli version\n\n"
   <> "Serve options (loopback HTTP + SSE API for Desktop GUI & TUI):\n"
@@ -133,6 +181,7 @@ pub fn help_text() -> String {
   <> "Review options (default diffs tracked/staged working-tree changes from merge-base):\n"
   <> "  --repo <dir>             Repository path (default: .)\n"
   <> "  --base <ref>             Git base ref to diff against (default: main)\n"
+  <> "  --pr <number|url>        Review a GitHub PR via official `gh` CLI (read-only)\n"
   <> "  --committed              Diff base...HEAD only (ignore working tree)\n"
   <> "  --facets <csv>           Comma-separated facets (security,performance,sloppiness,architecture,correctness,contracts,tests,holistic)\n"
   <> "  --runners <csv>          Comma-separated runners (claude[:model], codex[:model], gemini-cli[:model], anthropic[:model], openai[:model], openai-compat:<model>, gemini[:model])\n"
@@ -165,6 +214,47 @@ pub fn run(args: List(String)) -> Int {
     Ok(Review(opts)) -> execute_review(opts)
     Ok(Serve(opts)) ->
       server.serve_forever(opts.repo_dir, opts.port, app_version)
+    Ok(PostMerge(opts)) -> execute_post_merge(opts)
+    Ok(Comment(opts)) -> execute_comment(opts)
+  }
+}
+
+fn execute_post_merge(opts: PostMergeOptions) -> Int {
+  case github.check_post_merge(opts.repo_dir, opts.target) {
+    Error(err) -> {
+      io.println_error("buenzli: " <> err)
+      1
+    }
+    Ok(report) -> {
+      let rendered = case opts.json_output {
+        True -> report |> github.encode_post_merge_report |> json.to_string
+        False -> github.render_post_merge_markdown(report)
+      }
+      io.println(rendered)
+      post_merge_exit_code(opts.require_pass, report.status)
+    }
+  }
+}
+
+fn execute_comment(opts: CommentOptions) -> Int {
+  case opts.confirmed {
+    False -> {
+      io.println_error(
+        "buenzli: refusing to post PR comment without explicit --confirm flag",
+      )
+      1
+    }
+    True ->
+      case github.post_pr_comment(opts.repo_dir, opts.pr_target, opts.body) {
+        Error(err) -> {
+          io.println_error("buenzli: " <> err)
+          1
+        }
+        Ok(url) -> {
+          io.println(url)
+          0
+        }
+      }
   }
 }
 
@@ -174,7 +264,7 @@ fn execute_review(opts: ReviewOptions) -> Int {
       io.println_error("buenzli: " <> err)
       1
     }
-    Ok(#(repo_cfg, files, settled_ids)) -> {
+    Ok(#(repo_cfg, files, settled_ids, pr_title, pr_body, display_base)) -> {
       let active_facets = option.unwrap(opts.facets, repo_cfg.facets)
       let active_bar = option.unwrap(opts.bar, repo_cfg.bar)
       let all_hints = list.append(repo_cfg.hints, opts.hints)
@@ -185,7 +275,7 @@ fn execute_review(opts: ReviewOptions) -> Int {
           let runner_labels = list.map(opts.runners, runner.format_spec)
           let ctx_paths = list.map(context_docs, fn(d) { d.path })
           io.println(render.render_dry_run(
-            opts.base_ref,
+            display_base,
             active_bar,
             files,
             active_facets,
@@ -233,6 +323,8 @@ fn execute_review(opts: ReviewOptions) -> Int {
                 active_facets,
                 active_bar,
                 all_hints,
+                pr_title,
+                pr_body,
               )
             }
           }
@@ -250,6 +342,8 @@ fn run_live_review(
   active_facets: List(Facet),
   active_bar: QualityBar,
   all_hints: List(String),
+  pr_title: Option(String),
+  pr_body: Option(String),
 ) -> Int {
   let orch_cfg =
     OrchestratorConfig(
@@ -274,8 +368,8 @@ fn run_live_review(
           published_paths: repo_cfg.published,
           hints: all_hints,
           settled_ids: settled_ids,
-          pr_title: None,
-          pr_body: None,
+          pr_title: pr_title,
+          pr_body: pr_body,
           diff_budget_bytes: opts.diff_budget_bytes,
           context_budget_bytes: opts.context_budget_bytes,
         ))
@@ -322,13 +416,43 @@ fn run_live_review(
 
 fn prepare_review(
   opts: ReviewOptions,
-) -> Result(#(config.Config, List(diff.FileDiff), List(String)), String) {
+) -> Result(
+  #(
+    config.Config,
+    List(diff.FileDiff),
+    List(String),
+    Option(String),
+    Option(String),
+    String,
+  ),
+  String,
+) {
   case git.load_repo_config(opts.repo_dir) {
     Error(err) -> Error(err)
-    Ok(repo_cfg) ->
-      case git.load_diff(opts.repo_dir, opts.base_ref, opts.committed_only) {
+    Ok(repo_cfg) -> {
+      let diff_and_meta = case opts.pr_target {
+        Some(pr) ->
+          case github.load_pr(opts.repo_dir, pr) {
+            Error(err) -> Error(err)
+            Ok(pr_ctx) ->
+              Ok(#(
+                pr_ctx.raw_diff,
+                Some(pr_ctx.meta.title),
+                Some(pr_ctx.meta.body),
+                "PR " <> github.format_pr_target(pr),
+              ))
+          }
+        None ->
+          case
+            git.load_diff(opts.repo_dir, opts.base_ref, opts.committed_only)
+          {
+            Error(err) -> Error(err)
+            Ok(raw_diff) -> Ok(#(raw_diff, None, None, opts.base_ref))
+          }
+      }
+      case diff_and_meta {
         Error(err) -> Error(err)
-        Ok(raw_diff) ->
+        Ok(#(raw_diff, pr_title, pr_body, display_base)) ->
           case load_settled(opts.settle_file) {
             Error(err) -> Error(err)
             Ok(settled_ids) -> {
@@ -336,10 +460,18 @@ fn prepare_review(
                 raw_diff
                 |> diff.parse
                 |> config.filter_files(repo_cfg)
-              Ok(#(repo_cfg, files, settled_ids))
+              Ok(#(
+                repo_cfg,
+                files,
+                settled_ids,
+                pr_title,
+                pr_body,
+                display_base,
+              ))
             }
           }
       }
+    }
   }
 }
 
@@ -374,6 +506,12 @@ fn parse_review_flags(
       case git.validate_git_ref(val) {
         Ok(clean) ->
           parse_review_flags(rest, ReviewOptions(..opts, base_ref: clean))
+        Error(err) -> Error(err)
+      }
+    ["--pr", val, ..rest] ->
+      case github.parse_pr_ref(val) {
+        Ok(pr) ->
+          parse_review_flags(rest, ReviewOptions(..opts, pr_target: Some(pr)))
         Error(err) -> Error(err)
       }
     ["--hint", val, ..rest] ->
@@ -432,6 +570,7 @@ fn parse_review_flags(
           [
             "--repo",
             "--base",
+            "--pr",
             "--hint",
             "--settle",
             "--bar",
@@ -488,6 +627,112 @@ fn parse_runners_csv(csv: String) -> Result(List(RunnerSpec), String) {
         Ok(runners) -> Ok(list.unique(runners))
         Error(err) -> Error(err)
       }
+  }
+}
+
+fn parse_post_merge_flags(args: List(String)) -> Result(Command, String) {
+  parse_post_merge_loop(args, ".", None, False, False)
+}
+
+fn parse_post_merge_loop(
+  args: List(String),
+  repo_dir: String,
+  target: Option(PostMergeTarget),
+  json_output: Bool,
+  require_pass: Bool,
+) -> Result(Command, String) {
+  case args {
+    [] ->
+      case target {
+        Some(t) ->
+          Ok(
+            PostMerge(PostMergeOptions(
+              repo_dir: repo_dir,
+              target: t,
+              json_output: json_output,
+              require_pass: require_pass,
+            )),
+          )
+        None ->
+          Error(
+            "Missing post-merge target (expected PR number, PR URL, or commit SHA)",
+          )
+      }
+    ["--json", ..rest] ->
+      parse_post_merge_loop(rest, repo_dir, target, True, require_pass)
+    ["--require-pass", ..rest] ->
+      parse_post_merge_loop(rest, repo_dir, target, json_output, True)
+    ["--repo", val, ..rest] ->
+      parse_post_merge_loop(rest, val, target, json_output, require_pass)
+    ["--repo"] -> Error("Missing value for --repo")
+    [arg, ..rest] ->
+      case string.starts_with(arg, "-") {
+        True -> Error("Unknown post-merge option: " <> arg)
+        False ->
+          case target {
+            Some(_) -> Error("Unexpected extra positional argument: " <> arg)
+            None ->
+              case github.parse_post_merge_target(arg) {
+                Ok(parsed) ->
+                  parse_post_merge_loop(
+                    rest,
+                    repo_dir,
+                    Some(parsed),
+                    json_output,
+                    require_pass,
+                  )
+                Error(err) -> Error(err)
+              }
+          }
+      }
+  }
+}
+
+fn parse_comment_flags(args: List(String)) -> Result(Command, String) {
+  parse_comment_loop(args, ".", None, None, False)
+}
+
+fn parse_comment_loop(
+  args: List(String),
+  repo_dir: String,
+  pr: Option(PrTarget),
+  body: Option(String),
+  confirmed: Bool,
+) -> Result(Command, String) {
+  case args {
+    [] ->
+      case pr, body {
+        None, _ -> Error("comment requires --pr <number|url>")
+        _, None -> Error("comment requires --body <text>")
+        Some(pr_t), Some(text) ->
+          case string.trim(text) == "" {
+            True -> Error("comment --body cannot be empty")
+            False ->
+              Ok(
+                Comment(CommentOptions(
+                  repo_dir: repo_dir,
+                  pr_target: pr_t,
+                  body: text,
+                  confirmed: confirmed,
+                )),
+              )
+          }
+      }
+    ["--confirm", ..rest] -> parse_comment_loop(rest, repo_dir, pr, body, True)
+    ["--repo", val, ..rest] ->
+      parse_comment_loop(rest, val, pr, body, confirmed)
+    ["--pr", val, ..rest] ->
+      case github.parse_pr_ref(val) {
+        Ok(parsed) ->
+          parse_comment_loop(rest, repo_dir, Some(parsed), body, confirmed)
+        Error(err) -> Error(err)
+      }
+    ["--body", val, ..rest] ->
+      parse_comment_loop(rest, repo_dir, pr, Some(val), confirmed)
+    ["--repo"] -> Error("Missing value for --repo")
+    ["--pr"] -> Error("Missing value for --pr")
+    ["--body"] -> Error("Missing value for --body")
+    [unknown, ..] -> Error("Unknown comment option: " <> unknown)
   }
 }
 

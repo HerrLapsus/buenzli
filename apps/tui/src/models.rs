@@ -129,12 +129,24 @@ pub struct ReviewsListResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct StartReviewPayload {
     pub base_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
     pub committed_only: bool,
     pub facets: Vec<String>,
     pub runners: Vec<String>,
     pub hints: Vec<String>,
     pub bar: String,
     pub settled_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PostMergeReport {
+    pub target: String,
+    pub commit_sha: Option<String>,
+    pub status: String,
+    pub summary: String,
+    pub failing_run_name: Option<String>,
+    pub error_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

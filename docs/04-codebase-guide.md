@@ -19,6 +19,7 @@
 | `backend/src/buenzli/runner.gleam` | Gleam | ToS-compliant (`INV-06`) adapters: official read-only CLI headless modes (`claude`, `codex`, `gemini-cli`) + official HTTP APIs (`anthropic`, `openai`, `openai-compat`, `gemini`) | **Phase 1 Done** |
 | `backend/src/buenzli/orchestrator.gleam` | Gleam | Isolated BEAM/OTP sliding-window parallel facet pool with crash/timeout isolation and multi-model merging | **Phase 1 Done** |
 | `backend/src/buenzli/git.gleam` | Gleam | Isolated `git merge-base` + `git diff --no-ext-diff --no-textconv`, symlink-safe bounded `.buenzli.yml` & `AGENTS.md`/`CLAUDE.md`/`docs/*.md` loader | **Phase 1 Done** |
+| `backend/src/buenzli/github.gleam` | Gleam | Isolated (`INV-03`/`INV-06`) official `gh` CLI adapter: read-only PR loading (`--pr`), explicit confirmed PR comment publishing, and basic post-merge CI status + first error excerpt | **Phase 3 Done** |
 | `backend/src/buenzli/render.gleam` | Gleam | Pure Markdown renderer (verdict, provenance, inline referenced code hunks, hint answers, takeaways, failures) + dry-run summary | **Phase 1 Done** |
 | `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` & `buenzli serve` flag parser and execution pipelines (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`, `--port`) | **Phase 2 Done** |
 | `backend/src/buenzli/state.gleam` | Gleam | Bounded OTP review state & monitored SSE pub-sub actor (findings, status updates, per-finding chat history) | **Phase 2 Done** |

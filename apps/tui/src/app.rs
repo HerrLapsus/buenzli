@@ -4,8 +4,8 @@ use ratatui::widgets::ListState;
 
 use crate::api::BackendEvent;
 use crate::models::{
-    CodeSnippet, ConfigResponse, Finding, HealthResponse, ReviewRecord, ReviewSummary,
-    RunnerSource, StartReviewPayload,
+    CodeSnippet, ConfigResponse, Finding, HealthResponse, PostMergeReport, ReviewRecord,
+    ReviewSummary, RunnerSource, StartReviewPayload,
 };
 
 pub const MAX_OSC52_RAW_BYTES: usize = 74_994;
@@ -15,6 +15,7 @@ pub enum InputMode {
     Normal,
     ChatInput,
     Launcher,
+    PostMergeModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +52,7 @@ impl AgreementFilter {
 #[derive(Debug, Clone)]
 pub struct LauncherState {
     pub base_ref: String,
+    pub pr_ref: String,
     pub committed_only: bool,
     pub bar_index: usize,
     pub available_bars: Vec<String>,
@@ -91,6 +93,7 @@ impl LauncherState {
         }
         Self {
             base_ref: "main".to_string(),
+            pr_ref: String::new(),
             committed_only: false,
             bar_index,
             available_bars,
@@ -137,12 +140,18 @@ impl LauncherState {
         } else {
             vec![self.extra_hint.trim().to_string()]
         };
+        let pr = if self.pr_ref.trim().is_empty() {
+            None
+        } else {
+            Some(self.pr_ref.trim().to_string())
+        };
         Ok(StartReviewPayload {
             base_ref: if base_ref.is_empty() {
                 "main".to_string()
             } else {
                 base_ref.to_string()
             },
+            pr,
             committed_only: self.committed_only,
             facets,
             runners,
@@ -181,6 +190,11 @@ pub struct App {
     pub launcher: Option<LauncherState>,
     pub launcher_busy: bool,
 
+    pub post_merge_input: String,
+    pub post_merge_busy: bool,
+    pub post_merge_report: Option<PostMergeReport>,
+    pub post_merge_error: Option<String>,
+
     pub notice: Option<String>,
     pub load_seq: u64,
     pub should_quit: bool,
@@ -212,6 +226,10 @@ impl App {
             status_busy: false,
             launcher: None,
             launcher_busy: false,
+            post_merge_input: String::new(),
+            post_merge_busy: false,
+            post_merge_report: None,
+            post_merge_error: None,
             notice: Some("Connecting to local Gleam backend...".to_string()),
             load_seq: 0,
             should_quit: false,
@@ -644,6 +662,19 @@ impl App {
                         self.notice = Some(format!("Review failed: {}", payload.error));
                     }
                 }
+            }
+            BackendEvent::PostMergeChecked { report } => {
+                self.post_merge_busy = false;
+                self.post_merge_error = None;
+                let status = report.status.to_uppercase();
+                self.post_merge_report = Some(*report);
+                self.notice = Some(format!("Post-merge check: {status}"));
+            }
+            BackendEvent::PostMergeFailed { message } => {
+                self.post_merge_busy = false;
+                self.post_merge_report = None;
+                self.post_merge_error = Some(message.clone());
+                self.notice = Some(format!("Post-merge check failed: {message}"));
             }
         }
         None

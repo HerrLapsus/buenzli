@@ -6,6 +6,7 @@ import type {
   FindingStatus,
   FindingStatusEventPayload,
   HealthResponse,
+  PostMergeReport,
   ProgressEventPayload,
   ReviewErrorEventPayload,
   ReviewRecord,
@@ -115,6 +116,12 @@ export function sendFindingChat(
       method: "POST",
       body: JSON.stringify(body),
     },
+  );
+}
+
+export function fetchPostMergeCheck(target: string): Promise<PostMergeReport> {
+  return requestJson<PostMergeReport>(
+    `/api/post-merge/${encodeURIComponent(target.trim())}`,
   );
 }
 

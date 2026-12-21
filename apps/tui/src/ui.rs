@@ -47,6 +47,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     if app.input_mode == InputMode::Launcher {
         render_launcher_modal(frame, app);
+    } else if app.input_mode == InputMode::PostMergeModal {
+        render_post_merge_modal(frame, app);
     }
 }
 
@@ -632,7 +634,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or_default();
     let lines = vec![
         Line::from(Span::styled(
-            " j/k:select  J/K:scroll  f:facet  m:model  g:agree  h:settled  a/d/x/o:status  c:chat  y:copy  n:new  r:review  R:reload  q:quit",
+            " j/k:select  J/K:scroll  f:facet  m:model  g:agree  h:settled  a/d/x/o:status  c:chat  y:copy  n:new  p:post-merge  r:review  R:reload  q:quit",
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::styled(
@@ -670,6 +672,14 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     lines.push(Line::from(vec![
         focus_mark(1),
         Span::styled(
+            "GitHub PR (optional, #14 or URL): ",
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::raw(sanitize_terminal_text(&launcher.pr_ref)),
+    ]));
+    lines.push(Line::from(vec![
+        focus_mark(2),
+        Span::styled(
             "Committed Only (Space): ",
             Style::default().fg(Color::Yellow),
         ),
@@ -680,7 +690,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
         }),
     ]));
     lines.push(Line::from(vec![
-        focus_mark(2),
+        focus_mark(3),
         Span::styled("Quality Bar (Space): ", Style::default().fg(Color::Yellow)),
         Span::raw(sanitize_terminal_text(launcher.current_bar())),
     ]));
@@ -691,7 +701,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
         .enumerate()
         .map(|(i, f)| {
             let on = launcher.selected_facets.get(i).copied().unwrap_or(false);
-            let cur = if launcher.focused_field == 3 && launcher.facet_cursor == i {
+            let cur = if launcher.focused_field == 4 && launcher.facet_cursor == i {
                 ">"
             } else {
                 ""
@@ -704,7 +714,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
         })
         .collect();
     lines.push(Line::from(vec![
-        focus_mark(3),
+        focus_mark(4),
         Span::styled("Facets (←/→ + Space): ", Style::default().fg(Color::Yellow)),
         Span::raw(facet_summary.join(" ")),
     ]));
@@ -721,7 +731,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
                 .and_then(|c| c.runners.iter().find(|entry| &entry.spec == r))
                 .map(|entry| entry.configured)
                 .unwrap_or(true);
-            let cur = if launcher.focused_field == 4 && launcher.runner_cursor == i {
+            let cur = if launcher.focused_field == 5 && launcher.runner_cursor == i {
                 ">"
             } else {
                 ""
@@ -735,7 +745,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
         })
         .collect();
     lines.push(Line::from(vec![
-        focus_mark(4),
+        focus_mark(5),
         Span::styled(
             "Runners (←/→ + Space): ",
             Style::default().fg(Color::Yellow),
@@ -756,7 +766,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     }
 
     lines.push(Line::from(vec![
-        focus_mark(5),
+        focus_mark(6),
         Span::styled("Extra Hint: ", Style::default().fg(Color::Yellow)),
         Span::raw(sanitize_terminal_text(&launcher.extra_hint)),
     ]));
@@ -776,6 +786,93 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .title(" Start Multi-Facet Review ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(SWISS_RED)),
+    );
+    frame.render_widget(modal, area);
+}
+
+fn render_post_merge_modal(frame: &mut Frame, app: &App) {
+    let area = centered_rect(74, 65, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled(
+                "Target (merged PR # / URL / SHA): ",
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::raw(sanitize_terminal_text(&app.post_merge_input)),
+        ]),
+        Line::from(Span::styled(
+            "Enter: run check  |  Esc: close",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+    ];
+
+    if app.post_merge_busy {
+        lines.push(Line::from(Span::styled(
+            "Checking GitHub Actions status via gh CLI...",
+            Style::default().fg(Color::Cyan),
+        )));
+    } else if let Some(err) = &app.post_merge_error {
+        lines.push(Line::from(Span::styled(
+            format!("Error: {}", sanitize_terminal_text(err)),
+            Style::default().fg(Color::Red),
+        )));
+    } else if let Some(rep) = &app.post_merge_report {
+        let color = match rep.status.as_str() {
+            "passed" => Color::Green,
+            "failed" => Color::Red,
+            _ => Color::Yellow,
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", sanitize_terminal_text(&rep.status).to_uppercase()),
+                Style::default()
+                    .bg(color)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "  {} — {}",
+                sanitize_terminal_text(&rep.target),
+                sanitize_terminal_text(&rep.summary)
+            )),
+        ]));
+        if let Some(sha) = &rep.commit_sha {
+            lines.push(Line::from(format!(
+                "Commit: {}",
+                sanitize_terminal_text(sha)
+            )));
+        }
+        if let Some(name) = &rep.failing_run_name {
+            lines.push(Line::from(Span::styled(
+                format!("Failing workflow: {}", sanitize_terminal_text(name)),
+                Style::default().fg(Color::Red),
+            )));
+        }
+        if let Some(excerpt) = &rep.error_excerpt {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "First Error Excerpt:",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for row in excerpt.lines() {
+                lines.push(Line::from(Span::styled(
+                    sanitize_terminal_text(row),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+    }
+
+    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title(" Basic Post-Merge Check ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(SWISS_RED)),
     );

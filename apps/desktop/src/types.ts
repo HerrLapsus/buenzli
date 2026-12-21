@@ -134,12 +134,23 @@ export interface ReviewSummary {
 
 export interface StartReviewPayload {
   base_ref: string;
+  pr?: string;
   committed_only: boolean;
   facets: string[];
   runners: string[];
   hints: string[];
   bar: QualityBar;
   settled_ids: string[];
+}
+
+export interface PostMergeReport {
+  target: string;
+  commit_sha: string | null;
+  status: "passed" | "pending" | "failed" | "not_merged" | "no_runs" | string;
+  summary: string;
+  failing_run_name: string | null;
+  failing_run_url: string | null;
+  error_excerpt: string | null;
 }
 
 export interface ProgressEventPayload {

@@ -2,6 +2,9 @@ import buenzli/codec
 import buenzli/config.{type Config}
 import buenzli/diff.{type FileDiff}
 import buenzli/git
+import buenzli/github.{
+  type PostMergeReport, type PostMergeTarget, type PrContext, type PrTarget,
+}
 import buenzli/orchestrator.{OrchestratorConfig}
 import buenzli/prompt.{type ContextDoc, PromptInput}
 import buenzli/render
@@ -38,6 +41,10 @@ pub type ServerConfig {
     port: Int,
     version: String,
     diff_loader: fn(String, String, Bool) -> Result(String, String),
+    pr_loader: fn(String, PrTarget) -> Result(PrContext, String),
+    pr_commenter: fn(String, PrTarget, String) -> Result(String, String),
+    post_merge_checker: fn(String, PostMergeTarget) ->
+      Result(PostMergeReport, String),
     config_loader: fn(String) -> Result(Config, String),
     context_loader: fn(String) -> List(ContextDoc),
     catalog_loader: fn() -> List(RunnerCatalogEntry),
@@ -63,6 +70,7 @@ pub type ApiResponse {
 type StartReviewInput {
   StartReviewInput(
     base_ref: String,
+    pr: Option(String),
     committed_only: Bool,
     facets: Option(List(String)),
     runners: Option(List(String)),
@@ -117,6 +125,9 @@ pub fn default_config(
     port: port,
     version: version,
     diff_loader: git.load_diff,
+    pr_loader: github.load_pr,
+    pr_commenter: github.post_pr_comment,
+    post_merge_checker: github.check_post_merge,
     config_loader: git.load_repo_config,
     context_loader: git.load_context_docs,
     catalog_loader: runner.catalog,
@@ -245,6 +256,17 @@ fn route_api_request(
       handle_update_status(store, review_id, finding_id, body, cors_headers)
     Post, ["api", "reviews", review_id, "findings", finding_id, "chat"] ->
       handle_finding_chat(cfg, store, review_id, finding_id, body, cors_headers)
+    Post, ["api", "reviews", review_id, "findings", finding_id, "publish"] ->
+      handle_publish_finding(
+        cfg,
+        store,
+        review_id,
+        finding_id,
+        body,
+        cors_headers,
+      )
+    Get, ["api", "post-merge", target] ->
+      handle_post_merge_check(cfg, target, cors_headers)
     _, _ -> json_error(404, "Endpoint not found", cors_headers)
   }
 }
@@ -644,7 +666,9 @@ fn handle_start_review(
         Ok(#(
           repo_cfg,
           files,
-          base_ref,
+          display_base,
+          pr_title,
+          pr_body,
           bar,
           facets,
           runners,
@@ -659,7 +683,7 @@ fn handle_start_review(
             state.create_review(
               store,
               NewReviewParams(
-                base_ref: base_ref,
+                base_ref: display_base,
                 committed_only: input.committed_only,
                 bar: bar,
                 facets: facets,
@@ -684,6 +708,8 @@ fn handle_start_review(
                     runners,
                     all_hints,
                     input.settled_ids,
+                    pr_title,
+                    pr_body,
                     diff_budget,
                     ctx_budget,
                     concurrency,
@@ -711,6 +737,8 @@ fn validate_and_resolve_start(
     Config,
     List(FileDiff),
     String,
+    Option(String),
+    Option(String),
     QualityBar,
     List(Facet),
     List(RunnerSpec),
@@ -722,9 +750,21 @@ fn validate_and_resolve_start(
   ),
   #(Int, String),
 ) {
-  case git.validate_git_ref(input.base_ref) {
-    Error(err) -> Error(#(400, err))
-    Ok(clean_ref) ->
+  let pr_ref_res = case input.pr {
+    None -> Ok(None)
+    Some(raw) ->
+      case string.trim(raw) {
+        "" -> Ok(None)
+        non_empty ->
+          case github.parse_pr_ref(non_empty) {
+            Ok(pr) -> Ok(Some(pr))
+            Error(err) -> Error(#(400, err))
+          }
+      }
+  }
+  case pr_ref_res {
+    Error(err) -> Error(err)
+    Ok(pr_opt) ->
       case cfg.config_loader(cfg.repo_dir) {
         Error(err) -> Error(#(500, "Failed to load repo config: " <> err))
         Ok(repo_cfg) ->
@@ -736,16 +776,39 @@ fn validate_and_resolve_start(
                 Ok(facets) ->
                   case parse_optional_runners(input.runners) {
                     Error(err) -> Error(#(400, err))
-                    Ok(runners) ->
-                      case
-                        cfg.diff_loader(
-                          cfg.repo_dir,
-                          clean_ref,
-                          input.committed_only,
-                        )
-                      {
-                        Error(err) -> Error(#(400, err))
-                        Ok(raw_diff) -> {
+                    Ok(runners) -> {
+                      let loaded_source = case pr_opt {
+                        Some(pr) ->
+                          case cfg.pr_loader(cfg.repo_dir, pr) {
+                            Error(err) -> Error(#(400, err))
+                            Ok(pr_ctx) ->
+                              Ok(#(
+                                pr_ctx.raw_diff,
+                                "PR " <> github.format_pr_target(pr),
+                                Some(pr_ctx.meta.title),
+                                Some(pr_ctx.meta.body),
+                              ))
+                          }
+                        None ->
+                          case git.validate_git_ref(input.base_ref) {
+                            Error(err) -> Error(#(400, err))
+                            Ok(clean_ref) ->
+                              case
+                                cfg.diff_loader(
+                                  cfg.repo_dir,
+                                  clean_ref,
+                                  input.committed_only,
+                                )
+                              {
+                                Error(err) -> Error(#(400, err))
+                                Ok(raw_diff) ->
+                                  Ok(#(raw_diff, clean_ref, None, None))
+                              }
+                          }
+                      }
+                      case loaded_source {
+                        Error(err) -> Error(err)
+                        Ok(#(raw_diff, display_base, pr_title, pr_body)) -> {
                           let files =
                             raw_diff
                             |> diff.parse
@@ -771,7 +834,9 @@ fn validate_and_resolve_start(
                           Ok(#(
                             repo_cfg,
                             files,
-                            clean_ref,
+                            display_base,
+                            pr_title,
+                            pr_body,
                             bar,
                             facets,
                             runners,
@@ -783,6 +848,7 @@ fn validate_and_resolve_start(
                           ))
                         }
                       }
+                    }
                   }
               }
           }
@@ -800,6 +866,8 @@ fn run_background_review(
   runners: List(RunnerSpec),
   all_hints: List(String),
   settled_ids: List(String),
+  pr_title: Option(String),
+  pr_body: Option(String),
   diff_budget_bytes: Int,
   context_budget_bytes: Int,
   concurrency: Int,
@@ -838,8 +906,8 @@ fn run_background_review(
               published_paths: repo_cfg.published,
               hints: all_hints,
               settled_ids: settled_ids,
-              pr_title: None,
-              pr_body: None,
+              pr_title: pr_title,
+              pr_body: pr_body,
               diff_budget_bytes: diff_budget_bytes,
               context_budget_bytes: context_budget_bytes,
             ))
@@ -999,6 +1067,86 @@ fn handle_finding_chat(
   }
 }
 
+fn handle_publish_finding(
+  cfg: ServerConfig,
+  store: Store,
+  review_id: String,
+  finding_id: String,
+  raw_body: String,
+  cors_headers: List(#(String, String)),
+) -> ApiResponse {
+  let decoder = {
+    use pr_ref <- decode.field("pr", decode.string)
+    use confirm <- decode.optional_field("confirm", False, decode.bool)
+    decode.success(#(pr_ref, confirm))
+  }
+  case json.parse(raw_body, decoder) {
+    Error(err) ->
+      json_error(
+        400,
+        "Invalid publish payload: " <> string.inspect(err),
+        cors_headers,
+      )
+    Ok(#(_pr_ref, False)) ->
+      json_error(
+        400,
+        "Publishing to a GitHub PR requires explicit confirm: true",
+        cors_headers,
+      )
+    Ok(#(pr_ref, True)) ->
+      case github.parse_pr_ref(pr_ref) {
+        Error(err) -> json_error(400, err, cors_headers)
+        Ok(pr_target) ->
+          case state.get_chat_context(store, review_id, finding_id) {
+            Error(NotFound(msg)) -> json_error(404, msg, cors_headers)
+            Ok(ctx) -> {
+              let body = github.format_finding_comment(ctx.finding, ctx.snippet)
+              case cfg.pr_commenter(cfg.repo_dir, pr_target, body) {
+                Error(err) ->
+                  json_error(
+                    502,
+                    "Failed to publish PR comment: " <> err,
+                    cors_headers,
+                  )
+                Ok(comment_url) ->
+                  json_ok(
+                    200,
+                    json.object([
+                      #("pr", json.string(github.format_pr_target(pr_target))),
+                      #("finding_id", json.string(finding_id)),
+                      #("url", json.string(comment_url)),
+                    ])
+                      |> json.to_string,
+                    cors_headers,
+                  )
+              }
+            }
+          }
+      }
+  }
+}
+
+fn handle_post_merge_check(
+  cfg: ServerConfig,
+  raw_target: String,
+  cors_headers: List(#(String, String)),
+) -> ApiResponse {
+  case github.parse_post_merge_target(raw_target) {
+    Error(err) -> json_error(400, err, cors_headers)
+    Ok(target) ->
+      case cfg.post_merge_checker(cfg.repo_dir, target) {
+        Error(err) ->
+          json_error(502, "Post-merge check failed: " <> err, cors_headers)
+        Ok(report) ->
+          json_ok(
+            200,
+            report |> github.encode_post_merge_report |> json.to_string,
+            cors_headers,
+          )
+      }
+  }
+}
+
 fn resolve_chat_runner(
   requested: Option(String),
   finding_sources: List(RunnerSource),
@@ -1039,6 +1187,7 @@ fn match_source_runner(
 
 fn start_review_decoder() -> decode.Decoder(StartReviewInput) {
   use base_ref <- decode.optional_field("base_ref", "main", decode.string)
+  use pr <- decode.optional_field("pr", None, decode.optional(decode.string))
   use committed_only <- decode.optional_field(
     "committed_only",
     False,
@@ -1083,6 +1232,7 @@ fn start_review_decoder() -> decode.Decoder(StartReviewInput) {
   )
   decode.success(StartReviewInput(
     base_ref: base_ref,
+    pr: pr,
     committed_only: committed_only,
     facets: facets,
     runners: runners,

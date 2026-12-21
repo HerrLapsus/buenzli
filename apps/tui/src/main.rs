@@ -231,6 +231,7 @@ fn handle_key(key: KeyEvent, app: &mut App, client: &ApiClient, tx: &Sender<Back
         InputMode::Normal => handle_normal_key(key, app, client, tx),
         InputMode::ChatInput => handle_chat_key(key, app, client, tx),
         InputMode::Launcher => handle_launcher_key(key, app, client, tx),
+        InputMode::PostMergeModal => handle_post_merge_key(key, app, client, tx),
     }
 }
 
@@ -253,6 +254,14 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, client: &ApiClient, tx: &Send
         KeyCode::Char('g') => app.cycle_agreement_filter(),
         KeyCode::Char('h') => app.toggle_hide_settled(),
         KeyCode::Char('n') => app.open_launcher(),
+        KeyCode::Char('p') => {
+            if app.health.is_some() {
+                app.input_mode = InputMode::PostMergeModal;
+                app.post_merge_error = None;
+            } else {
+                app.notice = Some("Backend not connected — press R to retry".to_string());
+            }
+        }
         KeyCode::Char('R') => {
             let seq = app.next_seq();
             app.notice = Some("Reconnecting to backend...".to_string());
@@ -385,18 +394,18 @@ fn handle_launcher_key(
 
     match key.code {
         KeyCode::Tab | KeyCode::Down => {
-            launcher.focused_field = (launcher.focused_field + 1) % 6;
+            launcher.focused_field = (launcher.focused_field + 1) % 7;
         }
         KeyCode::BackTab | KeyCode::Up => {
-            launcher.focused_field = (launcher.focused_field + 5) % 6;
+            launcher.focused_field = (launcher.focused_field + 6) % 7;
         }
         KeyCode::Left => match launcher.focused_field {
-            3 if !launcher.available_facets.is_empty() => {
+            4 if !launcher.available_facets.is_empty() => {
                 launcher.facet_cursor = (launcher.facet_cursor + launcher.available_facets.len()
                     - 1)
                     % launcher.available_facets.len();
             }
-            4 if !launcher.available_runners.is_empty() => {
+            5 if !launcher.available_runners.is_empty() => {
                 launcher.runner_cursor =
                     (launcher.runner_cursor + launcher.available_runners.len() - 1)
                         % launcher.available_runners.len();
@@ -404,39 +413,42 @@ fn handle_launcher_key(
             _ => {}
         },
         KeyCode::Right => match launcher.focused_field {
-            3 if !launcher.available_facets.is_empty() => {
+            4 if !launcher.available_facets.is_empty() => {
                 launcher.facet_cursor =
                     (launcher.facet_cursor + 1) % launcher.available_facets.len();
             }
-            4 if !launcher.available_runners.is_empty() => {
+            5 if !launcher.available_runners.is_empty() => {
                 launcher.runner_cursor =
                     (launcher.runner_cursor + 1) % launcher.available_runners.len();
             }
             _ => {}
         },
         KeyCode::Char(' ') => match launcher.focused_field {
-            1 => launcher.committed_only = !launcher.committed_only,
-            2 if !launcher.available_bars.is_empty() => {
+            2 => launcher.committed_only = !launcher.committed_only,
+            3 if !launcher.available_bars.is_empty() => {
                 launcher.bar_index = (launcher.bar_index + 1) % launcher.available_bars.len();
             }
-            3 => {
+            4 => {
                 if let Some(flag) = launcher.selected_facets.get_mut(launcher.facet_cursor) {
                     *flag = !*flag;
                 }
             }
-            4 => {
+            5 => {
                 if let Some(flag) = launcher.selected_runners.get_mut(launcher.runner_cursor) {
                     *flag = !*flag;
                 }
             }
-            5 => launcher.extra_hint.push(' '),
+            6 => launcher.extra_hint.push(' '),
             _ => {}
         },
         KeyCode::Backspace => match launcher.focused_field {
             0 => {
                 launcher.base_ref.pop();
             }
-            5 => {
+            1 => {
+                launcher.pr_ref.pop();
+            }
+            6 => {
                 launcher.extra_hint.pop();
             }
             _ => {}
@@ -477,9 +489,52 @@ fn handle_launcher_key(
         KeyCode::Char(ch) if is_printable_char_key(key.modifiers, ch) => {
             match launcher.focused_field {
                 0 => launcher.base_ref.push(ch),
-                5 => launcher.extra_hint.push(ch),
+                1 => launcher.pr_ref.push(ch),
+                6 => launcher.extra_hint.push(ch),
                 _ => {}
             }
+        }
+        _ => {}
+    }
+}
+
+fn handle_post_merge_key(
+    key: KeyEvent,
+    app: &mut App,
+    client: &ApiClient,
+    tx: &Sender<BackendEvent>,
+) {
+    match key.code {
+        KeyCode::Esc => {
+            app.input_mode = InputMode::Normal;
+        }
+        KeyCode::Backspace => {
+            if !app.post_merge_busy {
+                app.post_merge_input.pop();
+            }
+        }
+        KeyCode::Enter => {
+            let target = app.post_merge_input.trim().to_string();
+            if target.is_empty() || app.post_merge_busy {
+                return;
+            }
+            app.post_merge_busy = true;
+            app.post_merge_error = None;
+            let c = client.clone();
+            let tx_c = tx.clone();
+            thread::spawn(move || match c.check_post_merge(&target) {
+                Ok(report) => {
+                    let _ = tx_c.send(BackendEvent::PostMergeChecked {
+                        report: Box::new(report),
+                    });
+                }
+                Err(message) => {
+                    let _ = tx_c.send(BackendEvent::PostMergeFailed { message });
+                }
+            });
+        }
+        KeyCode::Char(ch) if is_printable_char_key(key.modifiers, ch) && !app.post_merge_busy => {
+            app.post_merge_input.push(ch);
         }
         _ => {}
     }
