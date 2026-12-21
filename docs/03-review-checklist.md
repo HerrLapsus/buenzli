@@ -28,14 +28,15 @@ Used by fresh-context reviewer subagents (and by `buenzli review` itself once do
 - **Tests:**
   - Non-trivial logic has deterministic unit tests covering edge cases and failure paths.
 
-## Facet 2: Security & Architectural Invariants (`INV-01`–`INV-05`)
+## Facet 2: Security & Architectural Invariants (`INV-01`–`INV-06`)
 
-- **`INV-01` Thin Clients:** Zero diff parsing, facet orchestration, forge logic, or runner execution leaked into `apps/desktop/src-tauri` or `apps/tui`.
+- **`INV-01` Thin Clients:** Zero diff parsing, facet orchestration, forge logic, or runner execution leaked into `apps/desktop/src/`, `apps/desktop/src-tauri/`, or `apps/tui/`.
 - **`INV-02` Pure Gleam Core:** Core domain, diff parser, merger, and bar evaluator contain zero filesystem, shell, or HTTP side effects.
 - **`INV-03` Runner & Forge Isolation:** Provider-specific CLI flags, HTTP payloads, and `gh` calls stay strictly inside their adapter modules.
 - **Read-Only Agent Enforcement:** Review runners never mutate the working tree, commit, push, or post GitHub comments without explicit user action.
 - **Secret Hygiene:** API keys, `gh` tokens, and env credentials are never logged, persisted to disk, echoed into error messages, or passed as world-readable CLI flags when env/stdin is safer.
 - **Input & Subprocess Safety:** No shell interpolation (`sh -c`) with untrusted PR titles, branch names, file paths, or prompts; pass arguments cleanly and cap untrusted prompt/diff sizes.
+- **`INV-06` Provider ToS Compliance:** Verify every runner uses only official documented APIs (with user-supplied API keys) or officially documented headless CLI invocations—zero token/cookie harvesting, client spoofing, or ToS bypasses.
 
 ## Facet 3: Performance
 

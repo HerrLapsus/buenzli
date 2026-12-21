@@ -41,7 +41,7 @@
 
 ### Decision 3: Parallel Specialist Facet Actors + All-Runner Abstraction
 
-- **Decision:** Instead of sending one monolithic prompt to a single runner, model each review facet (Security, Performance, Sloppiness, Architecture, Correctness/Concurrency, Contracts, Tests, Holistic/Description) as an independent Gleam/OTP actor executing through a pluggable runner interface that supports **both local CLI agents** (`claude`, `codex`, `gemini`, etc.) **and direct LLM HTTP APIs** (Anthropic, OpenAI, Google Gemini, OpenAI-compatible/LiteLLM/Ollama). Preserve `(runner, model, facet)` provenance on every finding so results can be compared and merged across models.
+- **Decision:** Instead of sending one monolithic prompt to a single runner, model each review facet (Security, Performance, Sloppiness, Architecture, Correctness/Concurrency, Contracts, Tests, Holistic/Description) as an independent Gleam/OTP actor executing through a pluggable, **ToS-compliant (`INV-06`)** runner interface that supports **both official CLI headless modes** (`claude`, `codex`, `gemini`, etc.) **and official direct LLM HTTP APIs** (Anthropic, OpenAI, Google Gemini, OpenAI-compatible/LiteLLM/Ollama). Preserve `(runner, model, facet)` provenance on every finding so results can be compared and merged across models.
 - **Alternatives considered:**
   1. **Single CLI runner (e.g., Claude Code only):** Faster initial wiring, but locks out Codex/Gemini/direct APIs and prevents cross-provider model comparison.
   2. **Monolithic single prompt for all facets:** Fewer tokens up front, but blurs focus, hurts depth on subtle facets (security, slop, contracts), and prevents running different models per facet.
@@ -64,7 +64,10 @@ buenzli/
 │   └── workflows/ci.yml             # 3-OS CI (Ubuntu, Windows, macOS)
 ├── docs/
 │   ├── 01-architecture.md           # This document
-│   └── 02-requirements-and-backlog.md
+│   ├── 02-requirements-and-backlog.md
+│   ├── 03-review-checklist.md       # 4-facet adversarial review checklist
+│   ├── 04-codebase-guide.md         # Living codebase map, Mermaid flows & Gleam patterns
+│   └── adr/                         # Architecture Decision Records
 ├── backend/                         # Gleam (BEAM) domain core, facet actors, runner adapters, HTTP/SSE API
 │   ├── gleam.toml
 │   ├── src/
@@ -82,7 +85,7 @@ buenzli/
 ## 4. Phased Roadmap
 
 ### Phase 0 — Repository & Skeleton (Completed)
-- Initialize monorepo, Mode C way of working, 3-OS CI, Docker dev container, Gleam starter domain, and Tauri v2 + SolidJS shell.
+- Initialize monorepo, initial review-first workflow, 3-OS CI, Docker dev container, Gleam starter domain, and Tauri v2 + SolidJS shell.
 
 ### Phase 1 — Dogfoodable `buenzli review` CLI (Pure Gleam Core + Parallel Facets + Runners)
 - Expand Gleam pure domain types (`Facet`, `RunnerSource`, `Finding`, `QualityBar`, `Verdict`, pure merger) and unified-diff targeted hunk extraction (`diff.gleam` + `.buenzli.yml` filtering).

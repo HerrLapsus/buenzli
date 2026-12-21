@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
-- **Related:** `INV-02`, `INV-03`, `REQ-FAC-01`, `REQ-RUN-01`, `REQ-RUN-02`, `REV-02`
+- **Related:** `INV-02`, `INV-03`, `INV-06`, `REQ-FAC-01`, `REQ-RUN-01`, `REQ-RUN-02`, `REV-02`
 
 ## Context
 
@@ -11,7 +11,7 @@
 ## Decision
 
 1. Split each review run into independent specialist facets (**Security**, **Performance**, **Sloppiness**, **Architecture & Patterns**, **Correctness & Concurrency**, **Contracts & Breaking Changes**, **Test Quality**, and **Holistic / PR Description**) executed concurrently as BEAM/OTP actors.
-2. Isolate all AI execution behind a single Gleam runner boundary supporting **both local CLI agents** (`claude`, `codex`, `gemini`, custom read-only commands) **and direct LLM HTTP APIs** (Anthropic, OpenAI/OpenAI-compatible, Google Gemini).
+2. Isolate all AI execution behind a single Gleam runner boundary supporting **both officially documented CLI headless modes** (`claude`, `codex`, `gemini`, custom read-only commands) **and official direct LLM HTTP APIs** (Anthropic, OpenAI/OpenAI-compatible, Google Gemini), strictly complying with each provider's Terms of Service (`INV-06`).
 3. Tag every finding with provenance `(runner, model, facet)` and merge overlapping findings deterministically in pure Gleam so users can compare models side by side.
 
 ## Alternatives Considered

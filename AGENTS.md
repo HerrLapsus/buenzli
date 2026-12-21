@@ -27,7 +27,7 @@ We optimize for **zero mid-work context switches** while preserving **deep owner
    - Never rely solely on the authoring context to review its own diff.
    - Spawn independent, read-only reviewer subagent(s) in a clean context seeing only `git diff main...HEAD`, [docs/02-requirements-and-backlog.md](docs/02-requirements-and-backlog.md), and [docs/03-review-checklist.md](docs/03-review-checklist.md), auditing across four facets:
      1. **Correctness & Portability** (Gleam/Rust/TypeScript idioms, error paths, OTP hygiene, 3-OS parity)
-     2. **Security & Invariants** (`INV-01`–`INV-05`, read-only agent guarantees, zero secret leakage)
+     2. **Security & Invariants** (`INV-01`–`INV-06`, read-only agent guarantees, provider ToS compliance, zero secret leakage)
      3. **Performance** (large-diff memory/complexity, scheduler/UI thread responsiveness, redundant I/O or re-renders)
      4. **Sloppiness & Anti-Bloat** (dead code, speculative abstractions, noisy comments, weak tests, scope creep)
    - **Dogfooding:** Once the Phase 1 `buenzli review` CLI is functional, run `buenzli review` against the branch diff as part of Layer 2 as well.
@@ -44,5 +44,5 @@ We optimize for **zero mid-work context switches** while preserving **deep owner
      - The PR crosses a major one-way architectural seam (breaking local HTTP/SSE API schema, runner contract redesign, security/sandbox boundary change, or release packaging model).
 
 ### Architecture Invariants
-- Strictly uphold `INV-01`–`INV-05` in [docs/02-requirements-and-backlog.md](docs/02-requirements-and-backlog.md).
+- Strictly uphold `INV-01`–`INV-06` in [docs/02-requirements-and-backlog.md](docs/02-requirements-and-backlog.md).
 - Keep `apps/desktop/src-tauri` and `apps/tui` razor-thin (presentation/OS/terminal shells only) and keep `backend/` pure and portable so 3-OS CI stays green.

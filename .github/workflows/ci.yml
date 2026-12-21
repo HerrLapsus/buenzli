@@ -112,7 +112,8 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: apps/desktop/src-tauri/Cargo.toml
-          arguments: --config apps/desktop/src-tauri/deny.toml check
+          arguments: --all-features --config apps/desktop/src-tauri/deny.toml
+          command: check
 
   docker:
     name: Dev Container Image
