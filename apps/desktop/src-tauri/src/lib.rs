@@ -1,4 +1,5 @@
-use std::net::{SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -8,8 +9,9 @@ use serde::Serialize;
 use tauri::Manager;
 
 pub const DEFAULT_BACKEND_PORT: u16 = 4800;
-const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
-const SHIPMENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_HEALTH_RESPONSE_BYTES: usize = 1024;
+const SHIPMENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEV_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_ANCESTOR_SEARCH_DEPTH: usize = 6;
@@ -80,6 +82,7 @@ impl BackendLaunchSpec {
                 }
                 c.arg("-eval")
                     .arg("buenzli@@main:run(buenzli)")
+                    .arg("-noinput")
                     .arg("-noshell")
                     .arg("-extra")
                     .arg("serve")
@@ -143,6 +146,7 @@ pub struct BackendStatus {
 }
 
 struct BackendState {
+    port: u16,
     child: Option<Child>,
     starting: bool,
     stop_epoch: u64,
@@ -152,7 +156,7 @@ struct BackendState {
 }
 
 struct BackendInner {
-    port: u16,
+    port_pinned: bool,
     auto_start: bool,
     repo_override: Option<PathBuf>,
     state: Mutex<BackendState>,
@@ -185,27 +189,39 @@ impl Drop for StartingResetGuard<'_> {
 
 impl BackendManager {
     pub fn from_env() -> Self {
-        let port = parse_port(std::env::var("BUENZLI_BACKEND_PORT").ok().as_deref());
+        let raw_port = std::env::var("BUENZLI_BACKEND_PORT").ok();
+        let port_pinned = raw_port
+            .as_deref()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&p| p >= 1)
+            .is_some();
+        let port = parse_port(raw_port.as_deref());
         let auto_start = parse_bool_flag(std::env::var("BUENZLI_AUTO_START").ok().as_deref(), true);
         let repo_override = std::env::var("BUENZLI_REPO_DIR")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        Self::new_with_options(port, auto_start, repo_override)
+        Self::new_with_options(port, port_pinned, auto_start, repo_override)
     }
 
     pub fn new(port: u16, repo_override: Option<PathBuf>) -> Self {
-        Self::new_with_options(port, true, repo_override)
+        Self::new_with_options(port, false, true, repo_override)
     }
 
-    pub fn new_with_options(port: u16, auto_start: bool, repo_override: Option<PathBuf>) -> Self {
+    pub fn new_with_options(
+        port: u16,
+        port_pinned: bool,
+        auto_start: bool,
+        repo_override: Option<PathBuf>,
+    ) -> Self {
         Self {
             inner: Arc::new(BackendInner {
-                port,
+                port_pinned,
                 auto_start,
                 repo_override,
                 state: Mutex::new(BackendState {
+                    port,
                     child: None,
                     starting: false,
                     stop_epoch: 0,
@@ -221,17 +237,27 @@ impl BackendManager {
         self.inner.auto_start
     }
 
+    fn current_port(&self) -> u16 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .port
+    }
+
     pub fn status(&self) -> BackendStatus {
-        let reachable = is_loopback_port_open(self.inner.port, PROBE_TIMEOUT);
+        let port = self.current_port();
+        let reachable = is_buenzli_backend_healthy(port, PROBE_TIMEOUT);
         self.status_with_reachable(reachable)
     }
 
     fn status_with_reachable(&self, reachable: bool) -> BackendStatus {
         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let managed_running = poll_managed_child(&mut guard);
+        let port = guard.port;
         BackendStatus {
-            api_url: api_url_for_port(self.inner.port),
-            port: self.inner.port,
+            api_url: api_url_for_port(port),
+            port,
             reachable,
             managed_running,
             starting: guard.starting,
@@ -245,8 +271,9 @@ impl BackendManager {
         }
     }
 
-    /// Ensures a local loopback Gleam backend is reachable, spawning a managed child only when
-    /// no server is already listening on `127.0.0.1:<port>`.
+    /// Ensures a genuine local loopback `buenzli` Gleam backend is healthy, spawning a managed
+    /// child when none is answering `/api/health` (automatically falling back to a free loopback
+    /// port if the default port is occupied by another service such as WSL/Docker port relays).
     pub fn ensure_started(&self) -> Result<BackendStatus, String> {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -260,23 +287,25 @@ impl BackendManager {
         exe_dir: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<BackendStatus, String> {
-        if is_loopback_port_open(self.inner.port, PROBE_TIMEOUT) {
+        let initial_port = self.current_port();
+        if is_buenzli_backend_healthy(initial_port, PROBE_TIMEOUT) {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.last_error = None;
             drop(guard);
             return Ok(self.status_with_reachable(true));
         }
 
-        let (already_in_progress, epoch) = {
+        let (already_in_progress, epoch, preferred_port) = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let running = poll_managed_child(&mut guard);
             let epoch = guard.stop_epoch;
+            let port = guard.port;
             if running || guard.starting {
-                (true, epoch)
+                (true, epoch, port)
             } else {
                 guard.starting = true;
                 guard.last_error = None;
-                (false, epoch)
+                (false, epoch, port)
             }
         };
 
@@ -290,11 +319,22 @@ impl BackendManager {
             active: true,
         };
 
+        let launch_port =
+            pick_available_port(preferred_port, self.inner.port_pinned).inspect_err(|err| {
+                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.last_error = Some(err.clone());
+            })?;
+
+        if launch_port != preferred_port {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.port = launch_port;
+        }
+
         let spec = discover_launch_spec(
             exe_dir,
             cwd,
             self.inner.repo_override.as_deref(),
-            self.inner.port,
+            launch_port,
         )
         .ok_or_else(|| {
             let msg = "No local backend-shipment or buenzli backend/gleam.toml found. Start the server manually with `make serve`.".to_string();
@@ -375,7 +415,8 @@ impl BackendManager {
     fn wait_until_ready(&self, timeout: Duration, epoch: u64) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if is_loopback_port_open(self.inner.port, PROBE_TIMEOUT) {
+            let probe_port = self.current_port();
+            if is_buenzli_backend_healthy(probe_port, PROBE_TIMEOUT) {
                 return Ok(());
             }
             {
@@ -394,7 +435,7 @@ impl BackendManager {
         }
         Err(format!(
             "Timed out waiting for local backend on 127.0.0.1:{}",
-            self.inner.port
+            self.current_port()
         ))
     }
 }
@@ -480,9 +521,55 @@ pub fn api_url_for_port(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-pub fn is_loopback_port_open(port: u16, timeout: Duration) -> bool {
+/// Probes `GET http://127.0.0.1:<port>/api/health` and returns `true` ONLY if a genuine
+/// `buenzli` backend responds with HTTP 200 and `{"status":"ok",...,"repo":...}`.
+/// This prevents non-buenzli services or WSL/Docker port relays from blocking auto-start.
+pub fn is_buenzli_backend_healthy(port: u16, timeout: Duration) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, timeout).is_ok()
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req =
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; MAX_HEALTH_RESPONSE_BYTES];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let resp = String::from_utf8_lossy(&buf[..total]);
+    let status_ok = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
+    status_ok && resp.contains("\"status\":\"ok\"") && resp.contains("\"repo\"")
+}
+
+/// Returns `preferred` if bindable on `127.0.0.1`; otherwise picks an OS-assigned free loopback
+/// port unless the user explicitly pinned `BUENZLI_BACKEND_PORT`.
+pub fn pick_available_port(preferred: u16, pinned: bool) -> Result<u16, String> {
+    if TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], preferred))).is_ok() {
+        return Ok(preferred);
+    }
+    if pinned {
+        return Err(format!(
+            "Port 127.0.0.1:{preferred} is already occupied by another process. Unset BUENZLI_BACKEND_PORT for automatic port selection or pick another port."
+        ));
+    }
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .map_err(|err| format!("Failed to allocate a free loopback port: {err}"))?;
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|err| format!("Failed to inspect allocated loopback port: {err}"))
 }
 
 pub fn collect_shipment_ebin_dirs(shipment_dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -943,23 +1030,77 @@ mod tests {
     }
 
     #[test]
-    fn ensures_external_listener_untouched_and_records_errors_cleanly() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(is_loopback_port_open(port, Duration::from_millis(200)));
+    fn probes_genuine_buenzli_health_and_falls_back_when_port_is_occupied() {
+        // 1. A non-buenzli TCP listener (like wslrelay.exe closing immediately) is NOT healthy
+        let dummy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dummy_port = dummy.local_addr().unwrap().port();
+        let dummy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dummy_stop_bg = dummy_stop.clone();
+        let dummy_handle = std::thread::spawn(move || {
+            let _ = dummy.set_nonblocking(true);
+            while !dummy_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((stream, _)) = dummy.accept() {
+                    drop(stream);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
 
-        let mgr = BackendManager::new(port, None);
+        assert!(!is_buenzli_backend_healthy(
+            dummy_port,
+            Duration::from_millis(200)
+        ));
+        let fallback_port = pick_available_port(dummy_port, false).unwrap();
+        assert_ne!(fallback_port, dummy_port);
+        assert!(pick_available_port(dummy_port, true).is_err());
+
+        dummy_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = dummy_handle.join();
+
+        // 2. A genuine /api/health 200 responder IS detected and left untouched by stop_managed_child
+        let health_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let health_port = health_listener.local_addr().unwrap().port();
+        let health_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health_stop_bg = health_stop.clone();
+        let health_handle = std::thread::spawn(move || {
+            let _ = health_listener.set_nonblocking(true);
+            while !health_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = health_listener.accept() {
+                    let mut req_buf = [0u8; 256];
+                    let _ = stream.read(&mut req_buf);
+                    let body = "{\"status\":\"ok\",\"version\":\"0.1.0\",\"repo\":\"buenzli\"}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        assert!(is_buenzli_backend_healthy(
+            health_port,
+            Duration::from_millis(300)
+        ));
+        let mgr = BackendManager::new(health_port, None);
         let status = mgr.ensure_started().unwrap();
         assert!(status.reachable);
         assert!(!status.managed_running);
-        assert_eq!(status.port, port);
+        assert_eq!(status.port, health_port);
 
-        // stop_managed_child never touches an externally-started listener
         mgr.stop_managed_child();
-        assert!(is_loopback_port_open(port, Duration::from_millis(200)));
-        drop(listener);
+        assert!(is_buenzli_backend_healthy(
+            health_port,
+            Duration::from_millis(300)
+        ));
 
-        // Error paths: missing launch spec & missing repo dir record last_error cleanly
+        health_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = health_handle.join();
+
+        // 3. Error paths: missing launch spec & missing repo dir record last_error cleanly
         let unused_port = {
             let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
             tmp.local_addr().unwrap().port()
@@ -971,7 +1112,6 @@ mod tests {
             .is_err());
         assert!(mgr_err.status().last_error.is_some());
 
-        // Invalid repo_dir with valid shipment records clear error
         let ship_ebin = empty.join("backend-shipment").join("buenzli").join("ebin");
         std::fs::create_dir_all(&ship_ebin).unwrap();
         let err = mgr_err
