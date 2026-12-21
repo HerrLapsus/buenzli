@@ -310,7 +310,7 @@ fn step_file_line(
           case line {
             "\\ No newline at end of file" -> state
             "@@ " <> _ -> start_new_hunk(flush_hunk(state), line)
-            _ -> step_file_header(flush_hunk(state), file, line)
+            _ -> flush_hunk(state)
           }
         False ->
           case string.starts_with(line, "@@ ") {

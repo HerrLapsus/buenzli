@@ -417,13 +417,14 @@ fn strip_comment_loop(
 
 fn unquote_scalar(raw: String, line_no: Int) -> Result(String, String) {
   case string.pop_grapheme(raw) {
-    Ok(#("\"", tail)) -> unquote_double(tail, [], line_no)
-    Ok(#("'", tail)) -> unquote_single(tail, [], line_no)
+    Ok(#("\"", tail)) -> unquote_double(raw, tail, [], line_no)
+    Ok(#("'", tail)) -> unquote_single(raw, tail, [], line_no)
     _ -> Ok(raw)
   }
 }
 
 fn unquote_double(
+  raw: String,
   rest: String,
   acc: List(String),
   line_no: Int,
@@ -432,20 +433,21 @@ fn unquote_double(
     Error(Nil) ->
       Error("Unclosed double quote on line " <> int.to_string(line_no))
     Ok(#("\"", "")) -> Ok(acc |> list.reverse |> string.concat)
-    Ok(#("\"", _extra)) -> Ok("\"" <> rest)
+    Ok(#("\"", _extra)) -> Ok(raw)
     Ok(#("\\", tail)) ->
       case string.pop_grapheme(tail) {
         Error(Nil) ->
           Error(
             "Trailing escape in double quote on line " <> int.to_string(line_no),
           )
-        Ok(#(ch, tail2)) -> unquote_double(tail2, [ch, ..acc], line_no)
+        Ok(#(ch, tail2)) -> unquote_double(raw, tail2, [ch, ..acc], line_no)
       }
-    Ok(#(ch, tail)) -> unquote_double(tail, [ch, ..acc], line_no)
+    Ok(#(ch, tail)) -> unquote_double(raw, tail, [ch, ..acc], line_no)
   }
 }
 
 fn unquote_single(
+  raw: String,
   rest: String,
   acc: List(String),
   line_no: Int,
@@ -454,8 +456,8 @@ fn unquote_single(
     Error(Nil) ->
       Error("Unclosed single quote on line " <> int.to_string(line_no))
     Ok(#("'", "")) -> Ok(acc |> list.reverse |> string.concat)
-    Ok(#("'", _extra)) -> Ok("'" <> rest)
-    Ok(#(ch, tail)) -> unquote_single(tail, [ch, ..acc], line_no)
+    Ok(#("'", _extra)) -> Ok(raw)
+    Ok(#(ch, tail)) -> unquote_single(raw, tail, [ch, ..acc], line_no)
   }
 }
 

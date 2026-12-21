@@ -19,6 +19,7 @@ published:
 hints:
   - Don't skip https://example.com#auth # trailing comment
   - \"Check \\\"quoted\\\" # literal\"
+  - \"foo\" or \"bar\"
 "
   let assert Ok(cfg) = config.parse(yaml)
   assert cfg.bar == Standard
@@ -27,7 +28,11 @@ hints:
   assert cfg.focus == ["src/auth/**", "src/db/**"]
   assert cfg.published == ["api/openapi.yaml"]
   assert cfg.hints
-    == ["Don't skip https://example.com#auth", "Check \"quoted\" # literal"]
+    == [
+      "Don't skip https://example.com#auth",
+      "Check \"quoted\" # literal",
+      "\"foo\" or \"bar\"",
+    ]
 }
 
 pub fn parse_config_handles_quoted_commas_and_key_overwrites_test() {
