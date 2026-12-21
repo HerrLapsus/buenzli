@@ -1,0 +1,440 @@
+import buenzli/codec
+import buenzli/config
+import buenzli/diff
+import buenzli/git
+import buenzli/orchestrator.{OrchestratorConfig}
+import buenzli/prompt.{PromptInput}
+import buenzli/render
+import buenzli/review.{type Facet, type QualityBar, Blocked, Ready}
+import buenzli/runner.{type RunnerSpec, ClaudeCli}
+import gleam/int
+import gleam/io
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/set
+import gleam/string
+import simplifile
+
+pub type ReviewOptions {
+  ReviewOptions(
+    repo_dir: String,
+    base_ref: String,
+    committed_only: Bool,
+    facets: Option(List(Facet)),
+    runners: List(RunnerSpec),
+    hints: List(String),
+    bar: Option(QualityBar),
+    settle_file: Option(String),
+    diff_budget_bytes: Int,
+    context_budget_bytes: Int,
+    concurrency: Int,
+    timeout_ms: Int,
+    json_output: Bool,
+    require_ready: Bool,
+    dry_run: Bool,
+  )
+}
+
+pub type Command {
+  Help
+  Version
+  Review(ReviewOptions)
+}
+
+pub const app_version = "0.1.0"
+
+pub fn default_review_options() -> ReviewOptions {
+  ReviewOptions(
+    repo_dir: ".",
+    base_ref: "main",
+    committed_only: False,
+    facets: None,
+    runners: [ClaudeCli(None)],
+    hints: [],
+    bar: None,
+    settle_file: None,
+    diff_budget_bytes: 18_000,
+    context_budget_bytes: 6000,
+    concurrency: 4,
+    timeout_ms: 120_000,
+    json_output: False,
+    require_ready: False,
+    dry_run: False,
+  )
+}
+
+pub fn parse_args(args: List(String)) -> Result(Command, String) {
+  case args {
+    [] | ["help"] | ["--help"] | ["-h"] -> Ok(Help)
+    ["version"] | ["--version"] | ["-V"] -> Ok(Version)
+    ["review", ..rest] ->
+      case parse_review_flags(rest, default_review_options()) {
+        Ok(opts) ->
+          Ok(Review(ReviewOptions(..opts, hints: list.reverse(opts.hints))))
+        Error(err) -> Error(err)
+      }
+    [other, ..] ->
+      Error("Unknown command '" <> other <> "'. Run `buenzli help` for usage.")
+  }
+}
+
+pub fn help_text() -> String {
+  "buenzli "
+  <> app_version
+  <> " — Lean, cross-platform, agent-first code review CLI\n\n"
+  <> "Usage:\n"
+  <> "  buenzli review [options]\n"
+  <> "  buenzli help\n"
+  <> "  buenzli version\n\n"
+  <> "Review options:\n"
+  <> "  --repo <dir>             Repository path (default: .)\n"
+  <> "  --base <ref>             Git base ref to diff against (default: main)\n"
+  <> "  --committed              Diff base...HEAD only (ignore working tree)\n"
+  <> "  --facets <csv>           Comma-separated facets (security,performance,sloppiness,architecture,correctness,contracts,tests,holistic)\n"
+  <> "  --runners <csv>          Comma-separated runners (claude[:model], codex[:model], gemini-cli[:model], anthropic[:model], openai[:model], openai-compat:<model>, gemini[:model])\n"
+  <> "  --hint <text>            Extra focus question for reviewers (repeatable)\n"
+  <> "  --bar <level>            Quality bar: lenient | standard | strict\n"
+  <> "  --settle <file>          JSON file of previously settled finding IDs\n"
+  <> "  --diff-budget <bytes>    Max UTF-8 bytes of diff excerpt per facet (default: 18000)\n"
+  <> "  --context-budget <bytes> Max UTF-8 bytes of repo context docs (default: 6000)\n"
+  <> "  --concurrency <n>        Max parallel BEAM facet workers (default: 4)\n"
+  <> "  --timeout <ms>           Per-facet timeout in milliseconds (default: 120000)\n"
+  <> "  --json                   Emit structured JSON instead of Markdown\n"
+  <> "  --require-ready          Exit with code 3 when quality bar is blocked\n"
+  <> "  --dry-run                Parse diff/config and print review plan without calling runners"
+}
+
+pub fn run(args: List(String)) -> Int {
+  case parse_args(args) {
+    Error(err) -> {
+      io.println_error("buenzli: " <> err)
+      1
+    }
+    Ok(Help) -> {
+      io.println(help_text())
+      0
+    }
+    Ok(Version) -> {
+      io.println("buenzli " <> app_version)
+      0
+    }
+    Ok(Review(opts)) -> execute_review(opts)
+  }
+}
+
+fn execute_review(opts: ReviewOptions) -> Int {
+  case prepare_review(opts) {
+    Error(err) -> {
+      io.println_error("buenzli: " <> err)
+      1
+    }
+    Ok(#(repo_cfg, files, context_docs, settled_ids)) -> {
+      let active_facets = option.unwrap(opts.facets, repo_cfg.facets)
+      let active_bar = option.unwrap(opts.bar, repo_cfg.bar)
+      let all_hints = list.append(repo_cfg.hints, opts.hints)
+
+      case opts.dry_run {
+        True -> {
+          let runner_labels =
+            opts.runners
+            |> list.map(format_runner_spec)
+          let ctx_paths = list.map(context_docs, fn(d) { d.path })
+          io.println(render.render_dry_run(
+            opts.base_ref,
+            active_bar,
+            files,
+            active_facets,
+            runner_labels,
+            ctx_paths,
+          ))
+          0
+        }
+        False ->
+          case files {
+            [] -> {
+              let empty_result =
+                orchestrator.RunResult(
+                  findings: [],
+                  hint_answers: [],
+                  takeaways: [],
+                  summaries: [],
+                  failures: [],
+                )
+              let rendered = case opts.json_output {
+                True ->
+                  codec.encode_review_json([], Ready, active_bar, [], [], [])
+                False ->
+                  render.render_markdown(empty_result, Ready, active_bar, [])
+              }
+              io.println(rendered)
+              0
+            }
+            _ ->
+              run_live_review(
+                opts,
+                repo_cfg,
+                files,
+                context_docs,
+                settled_ids,
+                active_facets,
+                active_bar,
+                all_hints,
+              )
+          }
+      }
+    }
+  }
+}
+
+fn run_live_review(
+  opts: ReviewOptions,
+  repo_cfg: config.Config,
+  files: List(diff.FileDiff),
+  context_docs: List(prompt.ContextDoc),
+  settled_ids: List(String),
+  active_facets: List(Facet),
+  active_bar: QualityBar,
+  all_hints: List(String),
+) -> Int {
+  let orch_cfg =
+    OrchestratorConfig(
+      facets: active_facets,
+      runners: opts.runners,
+      max_concurrency: opts.concurrency,
+      timeout_ms: opts.timeout_ms,
+    )
+  let inner_timeout = int.max(opts.timeout_ms - 500, 1000)
+  let raw_result =
+    orchestrator.run(
+      orch_cfg,
+      fn(facet) {
+        prompt.build(PromptInput(
+          facet: facet,
+          diff_files: files,
+          context_docs: context_docs,
+          focus_paths: repo_cfg.focus,
+          published_paths: repo_cfg.published,
+          hints: all_hints,
+          settled_ids: settled_ids,
+          pr_title: None,
+          pr_body: None,
+          diff_budget_bytes: opts.diff_budget_bytes,
+          context_budget_bytes: opts.context_budget_bytes,
+        ))
+      },
+      fn(spec, facet, prompt_text) {
+        runner.execute(spec, facet, prompt_text, opts.repo_dir, inner_timeout)
+      },
+    )
+  let findings =
+    review.apply_settled(raw_result.findings, set.from_list(settled_ids))
+  let final_result = orchestrator.RunResult(..raw_result, findings: findings)
+  let verdict = review.evaluate_bar(findings, active_bar)
+
+  let rendered = case opts.json_output {
+    True -> {
+      let snippets = render.collect_snippets(findings, files, 3)
+      codec.encode_review_json(
+        findings,
+        verdict,
+        active_bar,
+        snippets,
+        final_result.hint_answers,
+        final_result.takeaways,
+      )
+    }
+    False -> render.render_markdown(final_result, verdict, active_bar, files)
+  }
+  io.println(rendered)
+
+  case opts.require_ready, verdict, final_result.failures {
+    True, Blocked(_), _ -> 3
+    True, Ready, [_, ..] -> 2
+    _, _, _ -> 0
+  }
+}
+
+fn prepare_review(
+  opts: ReviewOptions,
+) -> Result(
+  #(config.Config, List(diff.FileDiff), List(prompt.ContextDoc), List(String)),
+  String,
+) {
+  case git.load_repo_config(opts.repo_dir) {
+    Error(err) -> Error(err)
+    Ok(repo_cfg) ->
+      case git.load_diff(opts.repo_dir, opts.base_ref, opts.committed_only) {
+        Error(err) -> Error(err)
+        Ok(raw_diff) ->
+          case load_settled(opts.settle_file) {
+            Error(err) -> Error(err)
+            Ok(settled_ids) -> {
+              let files =
+                raw_diff
+                |> diff.parse
+                |> config.filter_files(repo_cfg)
+              let context_docs = git.load_context_docs(opts.repo_dir)
+              Ok(#(repo_cfg, files, context_docs, settled_ids))
+            }
+          }
+      }
+  }
+}
+
+fn load_settled(path_opt: Option(String)) -> Result(List(String), String) {
+  case path_opt {
+    None -> Ok([])
+    Some(path) ->
+      case simplifile.read(path) {
+        Ok(raw) -> codec.decode_settled_ids(raw)
+        Error(err) ->
+          Error(
+            "Failed to read settle file " <> path <> ": " <> string.inspect(err),
+          )
+      }
+  }
+}
+
+fn parse_review_flags(
+  args: List(String),
+  opts: ReviewOptions,
+) -> Result(ReviewOptions, String) {
+  case args {
+    [] -> Ok(opts)
+    ["--committed", ..rest] ->
+      parse_review_flags(rest, ReviewOptions(..opts, committed_only: True))
+    ["--json", ..rest] ->
+      parse_review_flags(rest, ReviewOptions(..opts, json_output: True))
+    ["--require-ready", ..rest] ->
+      parse_review_flags(rest, ReviewOptions(..opts, require_ready: True))
+    ["--dry-run", ..rest] ->
+      parse_review_flags(rest, ReviewOptions(..opts, dry_run: True))
+    ["--repo", val, ..rest] ->
+      parse_review_flags(rest, ReviewOptions(..opts, repo_dir: val))
+    ["--base", val, ..rest] ->
+      case git.validate_git_ref(val) {
+        Ok(clean) ->
+          parse_review_flags(rest, ReviewOptions(..opts, base_ref: clean))
+        Error(err) -> Error(err)
+      }
+    ["--hint", val, ..rest] ->
+      parse_review_flags(
+        rest,
+        ReviewOptions(..opts, hints: [val, ..opts.hints]),
+      )
+    ["--settle", val, ..rest] ->
+      parse_review_flags(rest, ReviewOptions(..opts, settle_file: Some(val)))
+    ["--bar", val, ..rest] ->
+      case review.parse_bar(val) {
+        Ok(bar) ->
+          parse_review_flags(rest, ReviewOptions(..opts, bar: Some(bar)))
+        Error(Nil) -> Error("Invalid --bar value: " <> val)
+      }
+    ["--facets", val, ..rest] ->
+      case parse_facets_csv(val) {
+        Ok(facets) ->
+          parse_review_flags(rest, ReviewOptions(..opts, facets: Some(facets)))
+        Error(err) -> Error(err)
+      }
+    ["--runners", val, ..rest] ->
+      case parse_runners_csv(val) {
+        Ok(runners) ->
+          parse_review_flags(rest, ReviewOptions(..opts, runners: runners))
+        Error(err) -> Error(err)
+      }
+    ["--diff-budget", val, ..rest] ->
+      case parse_positive_int("--diff-budget", val) {
+        Ok(n) ->
+          parse_review_flags(rest, ReviewOptions(..opts, diff_budget_bytes: n))
+        Error(err) -> Error(err)
+      }
+    ["--context-budget", val, ..rest] ->
+      case parse_positive_int("--context-budget", val) {
+        Ok(n) ->
+          parse_review_flags(
+            rest,
+            ReviewOptions(..opts, context_budget_bytes: n),
+          )
+        Error(err) -> Error(err)
+      }
+    ["--concurrency", val, ..rest] ->
+      case parse_positive_int("--concurrency", val) {
+        Ok(n) -> parse_review_flags(rest, ReviewOptions(..opts, concurrency: n))
+        Error(err) -> Error(err)
+      }
+    ["--timeout", val, ..rest] ->
+      case parse_positive_int("--timeout", val) {
+        Ok(n) -> parse_review_flags(rest, ReviewOptions(..opts, timeout_ms: n))
+        Error(err) -> Error(err)
+      }
+    [flag] ->
+      case
+        list.contains(
+          [
+            "--repo",
+            "--base",
+            "--hint",
+            "--settle",
+            "--bar",
+            "--facets",
+            "--runners",
+            "--diff-budget",
+            "--context-budget",
+            "--concurrency",
+            "--timeout",
+          ],
+          flag,
+        )
+      {
+        True -> Error("Missing value for " <> flag)
+        False -> Error("Unknown option: " <> flag)
+      }
+    [unknown, ..] -> Error("Unknown option: " <> unknown)
+  }
+}
+
+fn parse_facets_csv(csv: String) -> Result(List(Facet), String) {
+  let parts =
+    csv
+    |> string.split(",")
+    |> list.map(string.trim)
+    |> list.filter(fn(s) { s != "" })
+  case parts {
+    [] -> Error("--facets must specify at least one facet")
+    _ ->
+      list.try_map(parts, fn(part) {
+        case review.parse_facet(part) {
+          Ok(f) -> Ok(f)
+          Error(Nil) -> Error("Invalid facet in --facets: " <> part)
+        }
+      })
+  }
+}
+
+fn parse_runners_csv(csv: String) -> Result(List(RunnerSpec), String) {
+  let parts =
+    csv
+    |> string.split(",")
+    |> list.map(string.trim)
+    |> list.filter(fn(s) { s != "" })
+  case parts {
+    [] -> Error("--runners must specify at least one runner")
+    _ -> list.try_map(parts, runner.parse_spec)
+  }
+}
+
+fn parse_positive_int(flag: String, raw: String) -> Result(Int, String) {
+  case int.parse(string.trim(raw)) {
+    Ok(n) if n > 0 -> Ok(n)
+    _ -> Error(flag <> " must be a positive integer, got: " <> raw)
+  }
+}
+
+fn format_runner_spec(spec: RunnerSpec) -> String {
+  let src = runner.to_source(spec, review.Security)
+  let name = case src.kind {
+    review.Cli(n) -> n
+    review.HttpApi(p) -> p
+  }
+  name <> ":" <> src.model
+}

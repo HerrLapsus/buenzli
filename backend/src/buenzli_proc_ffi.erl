@@ -1,5 +1,8 @@
 -module(buenzli_proc_ffi).
--export([run_command/5, monotonic_ms/0]).
+-export([run_command/5, monotonic_ms/0, halt_code/1]).
+
+halt_code(Code) ->
+    erlang:halt(Code).
 
 monotonic_ms() ->
     erlang:monotonic_time(millisecond).
@@ -120,9 +123,12 @@ spawn_kill(Cmd, Args) ->
                     [{args, Args}, binary, exit_status, stderr_to_stdout, hide]
                 ),
                 receive
-                    {P, {exit_status, _}} -> ok
+                    {P, {exit_status, _}} ->
+                        flush_port(P),
+                        ok
                 after 1000 ->
                     catch port_close(P),
+                    flush_port(P),
                     ok
                 end
             catch

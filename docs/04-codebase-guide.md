@@ -1,6 +1,6 @@
 # buenzli — Living Codebase Guide
 
-> **Last Updated:** Phase 0 (Repository Initialization)  
+> **Last Updated:** Phase 1 Complete (Dogfoodable `buenzli review` CLI)  
 > **Purpose:** Single-stop map of how `buenzli` works—updated at the end of every milestone so the owner can inspect any subsystem without gating every PR.
 
 ---
@@ -9,43 +9,49 @@
 
 | Path | Language | Responsibility | Status |
 | :--- | :--- | :--- | :--- |
-| `backend/src/buenzli.gleam` | Gleam | Backend/CLI entrypoint | Skeleton |
-| `backend/src/buenzli/review.gleam` | Gleam | Pure review domain (`Severity`, `Finding`, later `Facet`, `RunnerSource`, `QualityBar`, merger) | Skeleton |
-| `backend/src/buenzli/diff.gleam` | Gleam | Pure unified-diff parser & targeted hunk extractor | Phase 1 |
-| `backend/src/buenzli/config.gleam` | Gleam | `.buenzli.yml` parser & ignore/focus glob filter | Phase 1 |
-| `backend/src/buenzli/prompt.gleam` | Gleam | Specialist facet prompt builders & context assembly | Phase 1 |
-| `backend/src/buenzli/codec.gleam` | Gleam | Strict JSON decoder/encoder for runner outputs & CLI/API payloads | Phase 1 |
-| `backend/src/buenzli/runner.gleam` | Gleam | Pluggable runner boundary (CLI agents + direct HTTP LLM APIs) | Phase 1 |
-| `backend/src/buenzli/orchestrator.gleam` | Gleam | Parallel BEAM/OTP facet execution & finding synthesis | Phase 1 |
-| `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` CLI (git diff, repo context, Markdown/JSON output, dogfooding) | Phase 1 |
+| `backend/src/buenzli.gleam` | Gleam | CLI entrypoint (`argv` → `cli.run` → exit code via `proc.halt`) | **Phase 1 Done** |
+| `backend/src/buenzli/review.gleam` | Gleam | Pure review domain (`Facet`, `Severity`, `RiskLevel`, `RunnerSource`, `Finding`, `QualityBar`, $O(k \log k)$ multi-model cluster merger, `evaluate_bar`, `apply_settled`) | **Phase 1 Done** |
+| `backend/src/buenzli/diff.gleam` | Gleam | Pure $O(n)$ unified-diff parser (hunk counts, renames, CRLF, deleted files), targeted snippet extractor, and strict $O(\text{max\_bytes})$ excerpt truncator | **Phase 1 Done** |
+| `backend/src/buenzli/config.gleam` | Gleam | Zero-dep `.buenzli.yml` parser (quote/comment-aware) & polynomial two-pointer glob matcher (`*`, `**`, `?`, Windows/POSIX paths) | **Phase 1 Done** |
+| `backend/src/buenzli/prompt.gleam` | Gleam | 8 specialist facet prompt builders, neutralized untrusted PR/diff fences, and single-pass UTF-8 context budgets | **Phase 1 Done** |
+| `backend/src/buenzli/codec.gleam` | Gleam | Fenced-first + multi-candidate JSON extractor, strict `gleam_json` facet decoder, `--json` review & `--settle` codecs | **Phase 1 Done** |
+| `backend/src/buenzli_proc_ffi.erl` + `proc.gleam` | Erlang / Gleam | Safe argv-only `open_port({spawn_executable, ...})` runner (zero shell), OS-PID watchdog cleanup, UTF-8 sanitization, monotonic clock, exit code | **Phase 1 Done** |
+| `backend/src/buenzli/runner.gleam` | Gleam | ToS-compliant (`INV-06`) adapters: official read-only CLI headless modes (`claude`, `codex`, `gemini-cli`) + official HTTP APIs (`anthropic`, `openai`, `openai-compat`, `gemini`) | **Phase 1 Done** |
+| `backend/src/buenzli/orchestrator.gleam` | Gleam | Isolated BEAM/OTP sliding-window parallel facet pool with crash/timeout isolation and multi-model merging | **Phase 1 Done** |
+| `backend/src/buenzli/git.gleam` | Gleam | Isolated `git -c core.quotePath=false diff`, `.buenzli.yml` loader, and repo context doc loader (`AGENTS.md`, `CLAUDE.md`, `docs/`) | **Phase 1 Done** |
+| `backend/src/buenzli/render.gleam` | Gleam | Pure Markdown renderer (verdict, provenance, inline referenced code hunks, hint answers, takeaways, failures) + dry-run summary | **Phase 1 Done** |
+| `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` flag parser & end-to-end execution pipeline (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`) | **Phase 1 Done** |
 | `backend/src/buenzli/server.gleam` | Gleam | Local loopback HTTP/SSE API (`mist` + `wisp`) | Phase 2 |
-| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop UI (filters, inline hunks, model comparison, chat) | Skeleton |
-| `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton |
+| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop UI (filters, inline hunks, model comparison, chat) | Skeleton (Phase 2) |
+| `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton (Phase 2) |
 | `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client over loopback HTTP/SSE API | Phase 2 |
 
 ---
 
-## 2. End-to-End Data Flow
+## 2. End-to-End Data Flow (Phase 1 Active)
 
 ```mermaid
 flowchart LR
-  Git["Local Git Diff / GitHub PR"] --> Diff["diff.gleam (Pure Hunk Extractor)"]
-  Ctx["AGENTS.md / docs / .buenzli.yml"] --> Orch["orchestrator.gleam (BEAM/OTP Facet Actors)"]
-  Diff --> Orch
-  Orch -->|"Security / Perf / Slop / Arch / ..."| Run["runner.gleam (CLI Agents & LLM HTTP APIs)"]
-  Run --> Merge["review.gleam (Pure Merger & Quality Bar)"]
-  Merge --> CLI["buenzli review CLI (Markdown / JSON)"]
-  Merge --> API["server.gleam (Loopback HTTP + SSE)"]
-  API --> GUI["apps/desktop (Tauri v2 + SolidJS)"]
-  API --> TUI["apps/tui (Rust ratatui)"]
+  CLI["buenzli review CLI (cli.gleam)"] --> Git["git.gleam (git diff + .buenzli.yml + AGENTS.md)"]
+  Git --> Diff["diff.gleam + config.gleam (Pure Hunk & Glob Filter)"]
+  Diff --> Prompt["prompt.gleam (8 Facet Prompts + Neutralized Fences)"]
+  Prompt --> Orch["orchestrator.gleam (Isolated BEAM/OTP Sliding Pool)"]
+  Orch -->|"Parallel (Runner, Facet)"| Run["runner.gleam (ToS-Compliant CLIs & HTTPS APIs)"]
+  Run --> Codec["codec.gleam (Fenced-First Strict JSON Decoder)"]
+  Codec --> Merge["review.gleam (O(k log k) Cluster Merger & Bar)"]
+  Merge --> Out["render.gleam (Markdown + Inline Hunks) / --json"]
+  Merge -. "Phase 2" .-> API["server.gleam (Loopback HTTP + SSE)"]
+  API -. "Phase 2" .-> GUI["apps/desktop (Tauri v2 + SolidJS)"]
+  API -. "Phase 2" .-> TUI["apps/tui (Rust ratatui)"]
 ```
 
 ---
 
 ## 3. Gleam Patterns in `buenzli`
 
-*(Expanded at the end of every milestone with direct file/line references.)*
-
-- **Algebraic Data Types (Custom Types):** `Severity` and `Finding` in `backend/src/buenzli/review.gleam` model closed domain states with compiler-checked exhaustiveness.
-- **Exhaustive `case` Pattern Matching:** `severity_label` and `is_blocking` in `backend/src/buenzli/review.gleam` use pattern matching (`Info | Nit | Warning -> False`) so adding a new severity immediately flags every unhandled call site at compile time.
-- **Built-in `assert` Testing:** `backend/test/buenzli_test.gleam` uses Gleam's native `assert` with `gleeunit` for fast, zero-boilerplate unit specs.
+- **Algebraic Data Types & Exhaustive Matching:** `Facet`, `Severity`, `RunnerSpec`, `BarVerdict`, and `Command` across `review.gleam`, `runner.gleam`, and `cli.gleam` guarantee compiler-checked coverage whenever a new facet, runner, or CLI command is added.
+- **Record Update Syntax & Immutability:** `Finding(..primary, severity: severity)` (`review.gleam`), `ParserState(..state, ...)` (`diff.gleam`), and `ReviewOptions(..opts, ...)` (`cli.gleam`) update single fields cleanly without mutation.
+- **Tail-Recursive Linear Accumulators:** `sweep_clusters` (`review.gleam`), `take_within_bytes` (`diff.gleam`, `prompt.gleam`), and `match_segment_loop` (`config.gleam`) stay $O(n)$ on singly-linked lists with zero quadratic appends or exponential backtracking.
+- **`use` Expressions with `gleam/dynamic/decode`:** `codec.gleam` (`raw_finding_decoder`) and `runner.gleam` (`extract_anthropic_text`, `extract_openai_text`, `extract_gemini_text`) compose typed JSON decoders cleanly with `decode.field` and `decode.optional_field`.
+- **Erlang FFI & Monitored BEAM Processes:** `buenzli_proc_ffi.erl` + `proc.gleam` demonstrate safe `{spawn_executable, Exe}` ports with an independent monitor watchdog, while `orchestrator.gleam` shows isolated coordinator processes, `process.spawn_unlinked`, `process.monitor`, `process.Selector`, and crash/timeout recovery.
+- **Function-Type Dependency Injection:** `orchestrator.Executor` lets `orchestrator_test.gleam` exercise real parallel BEAM concurrency, panics, and timeouts deterministically without touching the network or disk.

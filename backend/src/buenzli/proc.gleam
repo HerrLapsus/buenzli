@@ -5,6 +5,9 @@ pub type CommandOutput {
 @external(erlang, "buenzli_proc_ffi", "monotonic_ms")
 pub fn monotonic_ms() -> Int
 
+@external(erlang, "buenzli_proc_ffi", "halt_code")
+pub fn halt(code: Int) -> Nil
+
 @external(erlang, "buenzli_proc_ffi", "run_command")
 fn ffi_run_command(
   executable: String,

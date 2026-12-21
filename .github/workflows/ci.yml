@@ -43,6 +43,9 @@ jobs:
       - name: Build & test
         run: gleam test
 
+      - name: CLI smoke test (dogfood dry-run)
+        run: gleam run -- review --repo .. --base HEAD --dry-run
+
   desktop:
     name: Desktop / Tauri (${{ matrix.os }})
     strategy:

@@ -70,7 +70,7 @@ pub fn run(
 ) -> RunResult {
   let reply_subject = process.new_subject()
   let _coordinator =
-    process.spawn_unlinked(fn() {
+    process.spawn(fn() {
       let result = run_isolated(config, build_prompt, executor)
       process.send(reply_subject, result)
     })
