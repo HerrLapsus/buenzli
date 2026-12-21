@@ -17,7 +17,8 @@ focus:
 published:
   - api/openapi.yaml
 hints:
-  - Check token expiration
+  - Don't skip https://example.com#auth # trailing comment
+  - \"Check \\\"quoted\\\" # literal\"
 "
   let assert Ok(cfg) = config.parse(yaml)
   assert cfg.bar == Standard
@@ -25,23 +26,41 @@ hints:
   assert cfg.ignore == ["*.snap", "**/generated/**"]
   assert cfg.focus == ["src/auth/**", "src/db/**"]
   assert cfg.published == ["api/openapi.yaml"]
-  assert cfg.hints == ["Check token expiration"]
+  assert cfg.hints
+    == ["Don't skip https://example.com#auth", "Check \"quoted\" # literal"]
 }
 
-pub fn parse_config_rejects_invalid_values_test() {
+pub fn parse_config_handles_quoted_commas_and_key_overwrites_test() {
+  let yaml =
+    "
+hints: [\"Check auth, billing\", \"Verify retries\"]
+ignore: [\"*.snap\"]
+ignore: []
+"
+  let assert Ok(cfg) = config.parse(yaml)
+  assert cfg.hints == ["Check auth, billing", "Verify retries"]
+  assert cfg.ignore == []
+}
+
+pub fn parse_config_rejects_invalid_values_and_unclosed_syntax_test() {
   assert config.parse("bar: bogus")
     == Error("Invalid quality bar 'bogus' on line 1")
   assert config.parse("facets: [nope]")
     == Error("Invalid facet 'nope' on line 1")
   assert config.parse("unknown_key: 123")
     == Error("Unknown config key 'unknown_key' on line 1")
+  assert config.parse("ignore: [\"*.snap\"")
+    == Error("Unclosed bracket in list on line 1")
+  assert config.parse("bar: \"strict")
+    == Error("Unclosed double quote on line 1")
 }
 
-pub fn matches_glob_handles_star_doublestar_and_windows_paths_test() {
+pub fn matches_glob_handles_star_doublestar_dot_slash_and_windows_paths_test() {
   assert config.matches_glob("*.snap", "foo.snap") == True
   assert config.matches_glob("*.snap", "dir/foo.snap") == False
   assert config.matches_glob("**/*.snap", "dir/sub/foo.snap") == True
-  assert config.matches_glob("src/auth/**", "src\\auth\\jwt\\verify.gleam")
+  assert config.matches_glob("./dist/**", "dist/app.js") == True
+  assert config.matches_glob("src/auth/**", ".\\src\\auth\\jwt\\verify.gleam")
     == True
   assert config.matches_glob("src/?.gleam", "src/a.gleam") == True
   assert config.matches_glob("src/?.gleam", "src/ab.gleam") == False

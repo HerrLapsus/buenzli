@@ -58,8 +58,12 @@ type ParserState {
     current_hunk: Option(Hunk),
     old_cursor: Int,
     new_cursor: Int,
+    old_remaining: Int,
+    new_remaining: Int,
   )
 }
+
+const truncation_marker = "\n\n... (diff truncated to byte budget)"
 
 pub fn parse(raw_diff: String) -> List(FileDiff) {
   let normalized = string.replace(raw_diff, "\r\n", "\n")
@@ -71,6 +75,8 @@ pub fn parse(raw_diff: String) -> List(FileDiff) {
       current_hunk: None,
       old_cursor: 0,
       new_cursor: 0,
+      old_remaining: 0,
+      new_remaining: 0,
     )
   let final_state = list.fold(lines, init, step_line)
   let flushed = flush_file(final_state)
@@ -92,8 +98,11 @@ pub fn extract_snippet(
     Ok(file) -> {
       let matched =
         file.hunks
+        |> list.filter(fn(hunk) {
+          hunk_overlaps_window(hunk, file.is_deleted, window_start, window_end)
+        })
         |> list.flat_map(fn(hunk) {
-          select_hunk_lines(hunk, window_start, window_end)
+          select_hunk_lines(hunk, file.is_deleted, window_start, window_end)
         })
       case matched {
         [] -> None
@@ -125,33 +134,140 @@ pub fn format_snippet(snippet: CodeSnippet) -> String {
 }
 
 pub fn format_excerpt(files: List(FileDiff), max_bytes: Int) -> String {
-  let budget = int.max(max_bytes, 0)
-  let #(chunks_rev, _used, truncated) =
-    list.fold(files, #([], 0, False), fn(acc, file) {
-      let #(chunks, used, was_cut) = acc
-      case was_cut || used >= budget {
-        True -> #(chunks, used, True)
-        False -> {
-          let rendered = format_file_diff(file)
-          let size = utf8_byte_size(rendered)
-          case used + size <= budget {
-            True -> #([rendered, ..chunks], used + size + 2, False)
+  case max_bytes <= 0 || files == [] {
+    True -> ""
+    False -> {
+      let #(full_chunks, _used, overflowed) =
+        render_files_within(files, max_bytes, [], 0)
+      case overflowed {
+        False ->
+          full_chunks
+          |> list.reverse
+          |> string.concat
+        True -> {
+          let marker_bytes = utf8_byte_size(truncation_marker)
+          case max_bytes <= marker_bytes {
+            True -> truncate_bytes(string.trim(truncation_marker), max_bytes)
             False -> {
-              let remaining = int.max(budget - used, 0)
-              let clipped = truncate_bytes(rendered, remaining)
-              #([clipped, ..chunks], budget, True)
+              let content_budget = max_bytes - marker_bytes
+              let #(clipped_chunks, _used2, _cut) =
+                render_files_within(files, content_budget, [], 0)
+              let body =
+                clipped_chunks
+                |> list.reverse
+                |> string.concat
+              body <> truncation_marker
             }
           }
         }
       }
-    })
-  let joined =
-    chunks_rev
-    |> list.reverse
-    |> string.join("\n\n")
-  case truncated {
-    True -> joined <> "\n\n... (diff truncated to byte budget)"
-    False -> joined
+    }
+  }
+}
+
+fn render_files_within(
+  files: List(FileDiff),
+  budget: Int,
+  acc: List(String),
+  used: Int,
+) -> #(List(String), Int, Bool) {
+  case files {
+    [] -> #(acc, used, False)
+    [file, ..rest] -> {
+      let sep = case acc {
+        [] -> ""
+        _ -> "\n\n"
+      }
+      case append_piece(sep, budget, acc, used) {
+        #(next_acc, next_used, True) -> #(next_acc, next_used, True)
+        #(next_acc, next_used, False) ->
+          case render_single_file_within(file, budget, next_acc, next_used) {
+            #(file_acc, file_used, True) -> #(file_acc, file_used, True)
+            #(file_acc, file_used, False) ->
+              render_files_within(rest, budget, file_acc, file_used)
+          }
+      }
+    }
+  }
+}
+
+fn render_single_file_within(
+  file: FileDiff,
+  budget: Int,
+  acc: List(String),
+  used: Int,
+) -> #(List(String), Int, Bool) {
+  case file.is_binary {
+    True ->
+      append_piece(
+        "### " <> file.path <> "\n(binary file changed)",
+        budget,
+        acc,
+        used,
+      )
+    False ->
+      case append_piece("### " <> file.path <> "\n```diff", budget, acc, used) {
+        #(acc1, used1, True) -> #(acc1, used1, True)
+        #(acc1, used1, False) ->
+          case render_hunks_within(file.hunks, budget, acc1, used1) {
+            #(acc2, used2, True) -> #(acc2, used2, True)
+            #(acc2, used2, False) -> append_piece("\n```", budget, acc2, used2)
+          }
+      }
+  }
+}
+
+fn render_hunks_within(
+  hunks: List(Hunk),
+  budget: Int,
+  acc: List(String),
+  used: Int,
+) -> #(List(String), Int, Bool) {
+  case hunks {
+    [] -> #(acc, used, False)
+    [hunk, ..rest] ->
+      case append_piece("\n" <> hunk.header, budget, acc, used) {
+        #(acc1, used1, True) -> #(acc1, used1, True)
+        #(acc1, used1, False) ->
+          case render_lines_within(hunk.lines, budget, acc1, used1) {
+            #(acc2, used2, True) -> #(acc2, used2, True)
+            #(acc2, used2, False) ->
+              render_hunks_within(rest, budget, acc2, used2)
+          }
+      }
+  }
+}
+
+fn render_lines_within(
+  lines: List(DiffLine),
+  budget: Int,
+  acc: List(String),
+  used: Int,
+) -> #(List(String), Int, Bool) {
+  case lines {
+    [] -> #(acc, used, False)
+    [line, ..rest] ->
+      case append_piece("\n" <> format_diff_line(line), budget, acc, used) {
+        #(acc1, used1, True) -> #(acc1, used1, True)
+        #(acc1, used1, False) -> render_lines_within(rest, budget, acc1, used1)
+      }
+  }
+}
+
+fn append_piece(
+  piece: String,
+  budget: Int,
+  acc: List(String),
+  used: Int,
+) -> #(List(String), Int, Bool) {
+  let size = utf8_byte_size(piece)
+  case used + size <= budget {
+    True -> #([piece, ..acc], used + size, False)
+    False -> {
+      let remaining = int.max(budget - used, 0)
+      let clipped = truncate_bytes(piece, remaining)
+      #([clipped, ..acc], used + utf8_byte_size(clipped), True)
+    }
   }
 }
 
@@ -189,9 +305,18 @@ fn step_file_line(
 ) -> ParserState {
   case state.current_hunk {
     Some(hunk) ->
-      case string.starts_with(line, "@@ ") {
-        True -> start_new_hunk(flush_hunk(state), line)
-        False -> append_hunk_line(state, hunk, line)
+      case state.old_remaining == 0 && state.new_remaining == 0 {
+        True ->
+          case line {
+            "\\ No newline at end of file" -> state
+            "@@ " <> _ -> start_new_hunk(flush_hunk(state), line)
+            _ -> step_file_header(flush_hunk(state), file, line)
+          }
+        False ->
+          case string.starts_with(line, "@@ ") {
+            True -> start_new_hunk(flush_hunk(state), line)
+            False -> append_hunk_line(state, hunk, line)
+          }
       }
     None -> step_file_header(state, file, line)
   }
@@ -214,13 +339,18 @@ fn step_file_header(
       ParserState(
         ..state,
         current_file: Some(
-          FileDiff(..file, previous_path: Some(clean_path(prev))),
+          FileDiff(
+            ..file,
+            previous_path: Some(clean_path(unquote_git_path(prev))),
+          ),
         ),
       )
     "rename to " <> next ->
       ParserState(
         ..state,
-        current_file: Some(FileDiff(..file, path: clean_path(next))),
+        current_file: Some(
+          FileDiff(..file, path: clean_path(unquote_git_path(next))),
+        ),
       )
     "Binary files " <> _ | "GIT binary patch" ->
       ParserState(
@@ -235,21 +365,53 @@ fn step_file_header(
             ..state,
             current_file: Some(FileDiff(..file, is_new: True)),
           )
-        False -> state
+        False ->
+          ParserState(
+            ..state,
+            current_file: Some(
+              FileDiff(
+                ..file,
+                path: case file.is_deleted {
+                  True -> cleaned
+                  False -> file.path
+                },
+                previous_path: case cleaned == file.path {
+                  True -> None
+                  False -> Some(cleaned)
+                },
+              ),
+            ),
+          )
       }
     }
     "+++ " <> new_raw -> {
       let cleaned = strip_diff_prefix(new_raw, "b/")
       case cleaned == "/dev/null" {
-        True ->
+        True -> {
+          let deleted_path = case file.previous_path {
+            Some(prev) -> prev
+            None -> file.path
+          }
           ParserState(
             ..state,
-            current_file: Some(FileDiff(..file, is_deleted: True)),
+            current_file: Some(
+              FileDiff(..file, path: deleted_path, is_deleted: True),
+            ),
           )
+        }
         False ->
           ParserState(
             ..state,
-            current_file: Some(FileDiff(..file, path: cleaned)),
+            current_file: Some(
+              FileDiff(
+                ..file,
+                path: cleaned,
+                previous_path: case file.previous_path {
+                  Some(prev) if prev == cleaned -> None
+                  other -> other
+                },
+              ),
+            ),
           )
       }
     }
@@ -275,6 +437,8 @@ fn start_new_hunk(state: ParserState, line: String) -> ParserState {
         current_hunk: Some(hunk),
         old_cursor: old_start,
         new_cursor: new_start,
+        old_remaining: old_count,
+        new_remaining: new_count,
       )
     }
     Error(Nil) -> state
@@ -299,6 +463,7 @@ fn append_hunk_line(
         ..state,
         current_hunk: Some(Hunk(..hunk, lines: [item, ..hunk.lines])),
         new_cursor: state.new_cursor + 1,
+        new_remaining: int.max(state.new_remaining - 1, 0),
       )
     }
     "-" <> rest -> {
@@ -313,6 +478,7 @@ fn append_hunk_line(
         ..state,
         current_hunk: Some(Hunk(..hunk, lines: [item, ..hunk.lines])),
         old_cursor: state.old_cursor + 1,
+        old_remaining: int.max(state.old_remaining - 1, 0),
       )
     }
     " " <> rest -> {
@@ -328,10 +494,28 @@ fn append_hunk_line(
         current_hunk: Some(Hunk(..hunk, lines: [item, ..hunk.lines])),
         old_cursor: state.old_cursor + 1,
         new_cursor: state.new_cursor + 1,
+        old_remaining: int.max(state.old_remaining - 1, 0),
+        new_remaining: int.max(state.new_remaining - 1, 0),
+      )
+    }
+    "" -> {
+      let item =
+        DiffLine(
+          kind: Context,
+          old_line: Some(state.old_cursor),
+          new_line: Some(state.new_cursor),
+          content: "",
+        )
+      ParserState(
+        ..state,
+        current_hunk: Some(Hunk(..hunk, lines: [item, ..hunk.lines])),
+        old_cursor: state.old_cursor + 1,
+        new_cursor: state.new_cursor + 1,
+        old_remaining: int.max(state.old_remaining - 1, 0),
+        new_remaining: int.max(state.new_remaining - 1, 0),
       )
     }
     "\\ No newline at end of file" -> state
-    "" -> state
     _ -> flush_hunk(state)
   }
 }
@@ -341,9 +525,21 @@ fn flush_hunk(state: ParserState) -> ParserState {
     Some(file), Some(hunk) -> {
       let finalized = Hunk(..hunk, lines: list.reverse(hunk.lines))
       let updated_file = FileDiff(..file, hunks: [finalized, ..file.hunks])
-      ParserState(..state, current_file: Some(updated_file), current_hunk: None)
+      ParserState(
+        ..state,
+        current_file: Some(updated_file),
+        current_hunk: None,
+        old_remaining: 0,
+        new_remaining: 0,
+      )
     }
-    _, _ -> ParserState(..state, current_hunk: None)
+    _, _ ->
+      ParserState(
+        ..state,
+        current_hunk: None,
+        old_remaining: 0,
+        new_remaining: 0,
+      )
   }
 }
 
@@ -363,13 +559,100 @@ fn flush_file(state: ParserState) -> ParserState {
 }
 
 fn parse_diff_git_header(line: String) -> #(String, String) {
-  let body = string.drop_start(line, 11)
-  case string.split_once(body, " b/") {
-    Ok(#(left, right)) -> #(strip_diff_prefix(left, "a/"), clean_path(right))
-    Error(Nil) -> {
-      let cleaned = clean_path(body)
-      #(cleaned, cleaned)
+  let body = string.trim(string.drop_start(line, 11))
+  case parse_quoted_pair(body) {
+    Ok(#(left, right)) -> #(
+      strip_diff_prefix(left, "a/"),
+      strip_diff_prefix(right, "b/"),
+    )
+    Error(Nil) ->
+      case split_symmetric_git_paths(body) {
+        Ok(same_path) -> #(same_path, same_path)
+        Error(Nil) ->
+          case string.split_once(body, " b/") {
+            Ok(#(left, right)) -> #(
+              strip_diff_prefix(left, "a/"),
+              clean_path(right),
+            )
+            Error(Nil) -> {
+              let cleaned = clean_path(body)
+              #(cleaned, cleaned)
+            }
+          }
+      }
+  }
+}
+
+fn split_symmetric_git_paths(body: String) -> Result(String, Nil) {
+  let len = string.length(body)
+  case len >= 5 && len % 2 == 1 {
+    False -> Error(Nil)
+    True -> {
+      let half = len / 2
+      let left = string.slice(body, 0, half)
+      let sep = string.slice(body, half, 1)
+      let right = string.slice(body, half + 1, half)
+      case sep == " " {
+        False -> Error(Nil)
+        True -> {
+          let norm_left = strip_diff_prefix(left, "a/")
+          let norm_right = strip_diff_prefix(right, "b/")
+          case norm_left == norm_right && norm_left != "" {
+            True -> Ok(norm_left)
+            False -> Error(Nil)
+          }
+        }
+      }
     }
+  }
+}
+
+fn parse_quoted_pair(body: String) -> Result(#(String, String), Nil) {
+  case string.starts_with(body, "\"") {
+    False -> Error(Nil)
+    True ->
+      case take_quoted_token(string.drop_start(body, 1), []) {
+        Ok(#(first, rest)) -> {
+          let trimmed_rest = string.trim_start(rest)
+          case string.starts_with(trimmed_rest, "\"") {
+            True ->
+              case take_quoted_token(string.drop_start(trimmed_rest, 1), []) {
+                Ok(#(second, _)) -> Ok(#(first, second))
+                Error(Nil) -> Error(Nil)
+              }
+            False -> Ok(#(first, trimmed_rest))
+          }
+        }
+        Error(Nil) -> Error(Nil)
+      }
+  }
+}
+
+fn take_quoted_token(
+  rest: String,
+  acc: List(String),
+) -> Result(#(String, String), Nil) {
+  case string.pop_grapheme(rest) {
+    Error(Nil) -> Error(Nil)
+    Ok(#("\"", tail)) -> Ok(#(acc |> list.reverse |> string.concat, tail))
+    Ok(#("\\", tail)) ->
+      case string.pop_grapheme(tail) {
+        Error(Nil) -> Error(Nil)
+        Ok(#(escaped, tail2)) -> take_quoted_token(tail2, [escaped, ..acc])
+      }
+    Ok(#(ch, tail)) -> take_quoted_token(tail, [ch, ..acc])
+  }
+}
+
+fn unquote_git_path(raw: String) -> String {
+  let trimmed = string.trim(raw)
+  case string.starts_with(trimmed, "\"") {
+    False -> trimmed
+    True ->
+      case take_quoted_token(string.drop_start(trimmed, 1), []) {
+        Ok(#(unquoted, "")) -> unquoted
+        _ -> trimmed
+      }
   }
 }
 
@@ -411,48 +694,77 @@ fn parse_range(raw: String, prefix: String) -> Result(#(Int, Int), Nil) {
   }
 }
 
+fn hunk_overlaps_window(
+  hunk: Hunk,
+  is_deleted: Bool,
+  window_start: Int,
+  window_end: Int,
+) -> Bool {
+  case is_deleted {
+    True -> {
+      let hunk_end = hunk.old_start + int.max(hunk.old_count - 1, 0)
+      hunk.old_start <= window_end && hunk_end >= window_start
+    }
+    False ->
+      case hunk.new_count == 0 {
+        True -> {
+          let anchor = hunk.new_start + 1
+          anchor >= window_start && anchor <= window_end
+        }
+        False -> {
+          let hunk_end = hunk.new_start + hunk.new_count - 1
+          hunk.new_start <= window_end && hunk_end >= window_start
+        }
+      }
+  }
+}
+
 fn select_hunk_lines(
   hunk: Hunk,
+  is_deleted: Bool,
   window_start: Int,
   window_end: Int,
 ) -> List(DiffLine) {
-  let initial_new = int.max(hunk.new_start - 1, 0)
-  let #(_last_new, selected_rev) =
-    list.fold(hunk.lines, #(initial_new, []), fn(acc, line) {
-      let #(last_new, kept) = acc
-      case line.new_line {
-        Some(n) ->
-          case n >= window_start && n <= window_end {
-            True -> #(n, [line, ..kept])
-            False -> #(n, kept)
+  case is_deleted {
+    True ->
+      list.filter(hunk.lines, fn(line) {
+        case line.old_line {
+          Some(o) -> o >= window_start && o <= window_end
+          None -> False
+        }
+      })
+    False ->
+      case hunk.new_count == 0 {
+        True -> {
+          let anchor = hunk.new_start + 1
+          case anchor >= window_start && anchor <= window_end {
+            True -> hunk.lines
+            False -> []
           }
-        None ->
-          case last_new + 1 >= window_start && last_new <= window_end {
-            True -> #(last_new, [line, ..kept])
-            False -> #(last_new, kept)
-          }
+        }
+        False -> {
+          let initial_new = int.max(hunk.new_start - 1, 0)
+          let #(_last_new, selected_rev) =
+            list.fold(hunk.lines, #(initial_new, []), fn(acc, line) {
+              let #(last_new, kept) = acc
+              case line.new_line {
+                Some(n) ->
+                  case n >= window_start && n <= window_end {
+                    True -> #(n, [line, ..kept])
+                    False -> #(n, kept)
+                  }
+                None -> {
+                  let next_new = last_new + 1
+                  case next_new >= window_start && next_new <= window_end {
+                    True -> #(last_new, [line, ..kept])
+                    False -> #(last_new, kept)
+                  }
+                }
+              }
+            })
+          list.reverse(selected_rev)
+        }
       }
-    })
-  list.reverse(selected_rev)
-}
-
-fn format_file_diff(file: FileDiff) -> String {
-  let header = "### " <> file.path
-  case file.is_binary {
-    True -> header <> "\n(binary file changed)"
-    False -> {
-      let body =
-        file.hunks
-        |> list.map(fn(hunk) {
-          let rendered_lines =
-            hunk.lines
-            |> list.map(format_diff_line)
-            |> string.join("\n")
-          hunk.header <> "\n" <> rendered_lines
-        })
-        |> string.join("\n")
-      header <> "\n```diff\n" <> body <> "\n```"
-    }
   }
 }
 
@@ -466,10 +778,14 @@ fn format_diff_line(line: DiffLine) -> String {
 }
 
 fn strip_diff_prefix(raw: String, prefix: String) -> String {
-  let trimmed = string.trim(raw)
-  case string.starts_with(trimmed, prefix) {
-    True -> clean_path(string.drop_start(trimmed, string.length(prefix)))
-    False -> clean_path(trimmed)
+  let normalized =
+    raw
+    |> unquote_git_path
+    |> string.trim
+    |> string.replace("\\", "/")
+  case string.starts_with(normalized, prefix) {
+    True -> clean_path(string.drop_start(normalized, string.length(prefix)))
+    False -> clean_path(normalized)
   }
 }
 
@@ -494,33 +810,31 @@ fn utf8_byte_size(text: String) -> Int {
 }
 
 fn truncate_bytes(text: String, max_bytes: Int) -> String {
-  case max_bytes <= 0 || utf8_byte_size(text) <= max_bytes {
-    True ->
-      case max_bytes <= 0 {
-        True -> ""
-        False -> text
-      }
+  case max_bytes <= 0 {
+    True -> ""
     False ->
-      text
-      |> string.to_graphemes
-      |> take_within_bytes(max_bytes, 0, [])
-      |> list.reverse
-      |> string.concat
+      case utf8_byte_size(text) <= max_bytes {
+        True -> text
+        False ->
+          take_within_bytes(text, max_bytes, 0, [])
+          |> list.reverse
+          |> string.concat
+      }
   }
 }
 
 fn take_within_bytes(
-  graphemes: List(String),
+  rest: String,
   max_bytes: Int,
   used: Int,
   acc: List(String),
 ) -> List(String) {
-  case graphemes {
-    [] -> acc
-    [g, ..rest] -> {
+  case string.pop_grapheme(rest) {
+    Error(Nil) -> acc
+    Ok(#(g, tail)) -> {
       let next_used = used + utf8_byte_size(g)
       case next_used <= max_bytes {
-        True -> take_within_bytes(rest, max_bytes, next_used, [g, ..acc])
+        True -> take_within_bytes(tail, max_bytes, next_used, [g, ..acc])
         False -> acc
       }
     }
