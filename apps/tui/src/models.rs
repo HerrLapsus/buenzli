@@ -119,8 +119,6 @@ pub struct ReviewRecord {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReviewSummary {
     pub id: String,
-    pub status: String,
-    pub verdict: Verdict,
 }
 
 #[derive(Debug, Clone, Deserialize)]

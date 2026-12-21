@@ -18,10 +18,10 @@ use crate::models::{
 pub const DEFAULT_API_BASE: &str = "http://127.0.0.1:4800";
 
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SSE_LINE_BYTES: usize = 512 * 1024;
+pub const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_DISCARD_BYTES: usize = 16 * 1024 * 1024;
 
-// RFC 3986 unreserved characters are left unencoded; everything else (including `/` and `:`) is percent-encoded.
+// RFC 3986 unreserved characters (excluding `.` handled explicitly to prevent dot-segment traversal).
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -31,28 +31,39 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 #[derive(Debug)]
 pub enum BackendEvent {
     Connected {
+        seq: u64,
         health: HealthResponse,
         config: Box<ConfigResponse>,
         reviews: Vec<ReviewSummary>,
         initial_review: Option<Box<ReviewRecord>>,
     },
-    ConnectionFailed(String),
+    ConnectionFailed {
+        seq: u64,
+        message: String,
+    },
     ReviewLoaded {
         seq: u64,
         review: Box<ReviewRecord>,
     },
+    LoadReviewFailed {
+        seq: u64,
+        message: String,
+    },
     ReviewStarted {
         seq: u64,
         review: Box<ReviewRecord>,
-        reviews: Vec<ReviewSummary>,
+        reviews: Option<Vec<ReviewSummary>>,
     },
-    ActionError {
-        context: String,
+    StartReviewFailed {
+        seq: u64,
         message: String,
     },
     StatusUpdated {
         review_id: String,
         response: Box<StatusUpdateResponse>,
+    },
+    StatusUpdateFailed {
+        message: String,
     },
     ChatCompleted {
         review_id: String,
@@ -64,16 +75,35 @@ pub enum BackendEvent {
         finding_id: String,
         message: String,
     },
-    SseConnected(bool),
-    SseSnapshot(Box<ReviewRecord>),
-    SseProgress(ProgressEventPayload),
+    SseConnected {
+        stream_id: u64,
+        connected: bool,
+    },
+    SseSnapshot {
+        stream_id: u64,
+        review: Box<ReviewRecord>,
+    },
+    SseProgress {
+        stream_id: u64,
+        payload: ProgressEventPayload,
+    },
     SseCompleted {
+        stream_id: u64,
         review: Box<ReviewRecord>,
         reviews: Option<Vec<ReviewSummary>>,
     },
-    SseFindingStatus(Box<FindingStatusEventPayload>),
-    SseChat(ChatEventPayload),
-    SseReviewError(ReviewErrorEventPayload),
+    SseFindingStatus {
+        stream_id: u64,
+        payload: Box<FindingStatusEventPayload>,
+    },
+    SseChat {
+        stream_id: u64,
+        payload: ChatEventPayload,
+    },
+    SseReviewError {
+        stream_id: u64,
+        payload: ReviewErrorEventPayload,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,9 +127,10 @@ impl ApiClient {
             .timeout(Duration::from_secs(120))
             .redirects(0)
             .build();
+        // Short read timeout so cancelled SSE threads exit cleanly within <=500ms.
         let sse_agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(3))
-            .timeout_read(Duration::from_secs(30))
+            .timeout_read(Duration::from_millis(500))
             .redirects(0)
             .build();
         Ok(Self {
@@ -168,7 +199,12 @@ impl ApiClient {
         self.post_json(&path, &body)
     }
 
-    pub fn spawn_sse_stream(&self, review_id: String, tx: Sender<BackendEvent>) -> Arc<AtomicBool> {
+    pub fn spawn_sse_stream(
+        &self,
+        review_id: String,
+        stream_id: u64,
+        tx: Sender<BackendEvent>,
+    ) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let client = self.clone();
@@ -182,19 +218,47 @@ impl ApiClient {
             while !stop_flag.load(Ordering::Relaxed) {
                 match client.sse_agent.get(&url).call() {
                     Ok(resp) => {
-                        let _ = tx.send(BackendEvent::SseConnected(true));
+                        if !stop_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send(BackendEvent::SseConnected {
+                                stream_id,
+                                connected: true,
+                            });
+                        }
                         let mut reader = BufReader::new(resp.into_reader());
-                        stream_sse_frames(&client, &mut reader, &stop_flag, &tx);
-                        let _ = tx.send(BackendEvent::SseConnected(false));
+                        stream_sse_frames(&mut reader, &stop_flag, |frame| {
+                            if !stop_flag.load(Ordering::Relaxed) {
+                                dispatch_sse_frame(&client, stream_id, frame, &tx);
+                            }
+                        });
+                        if !stop_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send(BackendEvent::SseConnected {
+                                stream_id,
+                                connected: false,
+                            });
+                        }
+                    }
+                    Err(ureq::Error::Status(404, _)) => {
+                        // Permanent review-not-found (e.g. evicted or backend restarted); stop retrying.
+                        if !stop_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send(BackendEvent::SseConnected {
+                                stream_id,
+                                connected: false,
+                            });
+                        }
+                        break;
                     }
                     Err(_) => {
-                        let _ = tx.send(BackendEvent::SseConnected(false));
+                        if !stop_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send(BackendEvent::SseConnected {
+                                stream_id,
+                                connected: false,
+                            });
+                        }
                     }
                 }
                 if stop_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                // Brief reconnect backoff while still polling stop_flag
                 for _ in 0..10 {
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
@@ -268,78 +332,122 @@ pub fn validate_loopback_base_url(raw: &str) -> Result<String, String> {
 }
 
 pub fn encode_path_segment(segment: &str) -> String {
-    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
-}
-
-pub fn parse_sse_block(lines: &[String]) -> Option<SseFrame> {
-    let mut event_name = String::from("message");
-    let mut data_lines: Vec<&str> = Vec::new();
-    let mut total_bytes: usize = 0;
-
-    for raw in lines {
-        let line = raw.trim_end_matches(['\r', '\n']);
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                event_name = trimmed.to_string();
-            }
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let value = rest.strip_prefix(' ').unwrap_or(rest);
-            total_bytes = total_bytes.saturating_add(value.len());
-            if total_bytes > MAX_SSE_EVENT_BYTES {
-                return None;
-            }
-            data_lines.push(value);
-        }
-    }
-
-    if data_lines.is_empty() {
-        None
-    } else {
-        Some(SseFrame {
-            event: event_name,
-            data: data_lines.join("\n"),
-        })
+    match segment {
+        "." => "%2E".to_string(),
+        ".." => "%2E%2E".to_string(),
+        other => utf8_percent_encode(other, PATH_SEGMENT_ENCODE_SET).to_string(),
     }
 }
 
-fn stream_sse_frames<R: Read>(
-    client: &ApiClient,
-    reader: &mut BufReader<R>,
+/// Incrementally parses SSE frames from `reader` with persistent partial-line buffering across
+/// read timeouts, strict 4 MB event caps, and clean discard of oversized lines/events.
+pub fn stream_sse_frames<R: BufRead, F: FnMut(SseFrame)>(
+    reader: &mut R,
     stop: &AtomicBool,
-    tx: &Sender<BackendEvent>,
+    mut on_frame: F,
 ) {
-    let mut block_lines: Vec<String> = Vec::new();
-    let mut block_bytes: usize = 0;
-    let mut line_buf = String::new();
+    let mut raw_line = Vec::<u8>::new();
+    let mut line_oversized = false;
+    let mut discarded_line_bytes: usize = 0;
+
+    let mut event_name = String::from("message");
+    let mut data_buf = String::new();
+    let mut has_data = false;
+    let mut event_oversized = false;
 
     while !stop.load(Ordering::Relaxed) {
-        line_buf.clear();
-        match read_bounded_line(reader, &mut line_buf, MAX_SSE_LINE_BYTES) {
-            Ok(0) => break,
-            Ok(_) => {
-                let clean = line_buf.trim_end_matches(['\r', '\n']);
-                if clean.is_empty() {
-                    if let Some(frame) = parse_sse_block(&block_lines) {
-                        dispatch_sse_frame(client, frame, tx);
+        match reader.fill_buf() {
+            Ok(&[]) => {
+                // EOF: flush any complete buffered line or trailing frame
+                if !raw_line.is_empty() {
+                    process_sse_line(
+                        &raw_line,
+                        line_oversized,
+                        &mut event_name,
+                        &mut data_buf,
+                        &mut has_data,
+                        &mut event_oversized,
+                    );
+                    raw_line.clear();
+                }
+                if has_data && !event_oversized {
+                    on_frame(SseFrame {
+                        event: std::mem::take(&mut event_name),
+                        data: std::mem::take(&mut data_buf),
+                    });
+                }
+                break;
+            }
+            Ok(chunk) => {
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if !line_oversized {
+                        if raw_line.len().saturating_add(pos) <= MAX_SSE_EVENT_BYTES {
+                            raw_line.extend_from_slice(&chunk[..pos]);
+                        } else {
+                            line_oversized = true;
+                            raw_line.clear();
+                        }
                     }
-                    block_lines.clear();
-                    block_bytes = 0;
+                    reader.consume(take);
+
+                    // Strip optional trailing `\r`
+                    if !line_oversized && raw_line.last() == Some(&b'\r') {
+                        raw_line.pop();
+                    }
+
+                    if !line_oversized && raw_line.is_empty() {
+                        if has_data && !event_oversized {
+                            on_frame(SseFrame {
+                                event: std::mem::replace(&mut event_name, "message".to_string()),
+                                data: std::mem::take(&mut data_buf),
+                            });
+                        } else {
+                            event_name.clear();
+                            event_name.push_str("message");
+                            data_buf.clear();
+                        }
+                        has_data = false;
+                        event_oversized = false;
+                    } else {
+                        process_sse_line(
+                            &raw_line,
+                            line_oversized,
+                            &mut event_name,
+                            &mut data_buf,
+                            &mut has_data,
+                            &mut event_oversized,
+                        );
+                    }
+                    raw_line.clear();
+                    line_oversized = false;
+                    discarded_line_bytes = 0;
                 } else {
-                    block_bytes = block_bytes.saturating_add(clean.len());
-                    if block_bytes <= MAX_SSE_EVENT_BYTES {
-                        block_lines.push(clean.to_string());
+                    let len = chunk.len();
+                    if !line_oversized {
+                        if raw_line.len().saturating_add(len) <= MAX_SSE_EVENT_BYTES {
+                            raw_line.extend_from_slice(chunk);
+                        } else {
+                            line_oversized = true;
+                            raw_line.clear();
+                            discarded_line_bytes = discarded_line_bytes.saturating_add(len);
+                        }
+                    } else {
+                        discarded_line_bytes = discarded_line_bytes.saturating_add(len);
+                    }
+                    reader.consume(len);
+                    if discarded_line_bytes > MAX_SSE_DISCARD_BYTES {
+                        // Malformed newline-less stream exceeding safety bound; disconnect cleanly.
+                        break;
                     }
                 }
             }
             Err(err)
                 if err.kind() == std::io::ErrorKind::TimedOut
-                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+                    || err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted =>
             {
-                // Heartbeat/read timeout: re-check stop flag and continue waiting
+                // Preserve `raw_line` across timeouts/EINTR and re-check `stop` flag.
                 continue;
             }
             Err(_) => break,
@@ -347,73 +455,91 @@ fn stream_sse_frames<R: Read>(
     }
 }
 
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    out: &mut String,
-    max_bytes: usize,
-) -> std::io::Result<usize> {
-    let mut raw = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            break;
-        }
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            let room = max_bytes.saturating_sub(raw.len());
-            let copy_len = take.min(room);
-            raw.extend_from_slice(&buf[..copy_len]);
-            reader.consume(take);
-            total += take;
-            break;
-        } else {
-            let len = buf.len();
-            let room = max_bytes.saturating_sub(raw.len());
-            let copy_len = len.min(room);
-            raw.extend_from_slice(&buf[..copy_len]);
-            reader.consume(len);
-            total += len;
-        }
+fn process_sse_line(
+    raw_line: &[u8],
+    line_oversized: bool,
+    event_name: &mut String,
+    data_buf: &mut String,
+    has_data: &mut bool,
+    event_oversized: &mut bool,
+) {
+    if line_oversized {
+        *event_oversized = true;
+        data_buf.clear();
+        return;
     }
-    *out = String::from_utf8_lossy(&raw).into_owned();
-    Ok(total)
+    if raw_line.starts_with(b":") || *event_oversized {
+        return;
+    }
+    let line = String::from_utf8_lossy(raw_line);
+    if let Some(rest) = line.strip_prefix("event:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 128 {
+            event_name.clear();
+            event_name.push_str(trimmed);
+        }
+    } else if let Some(rest) = line.strip_prefix("data:") {
+        let value = rest.strip_prefix(' ').unwrap_or(rest);
+        let extra = value.len() + usize::from(*has_data);
+        if data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+            *event_oversized = true;
+            data_buf.clear();
+            return;
+        }
+        if *has_data {
+            data_buf.push('\n');
+        }
+        data_buf.push_str(value);
+        *has_data = true;
+    }
 }
 
-fn dispatch_sse_frame(client: &ApiClient, frame: SseFrame, tx: &Sender<BackendEvent>) {
+fn dispatch_sse_frame(
+    client: &ApiClient,
+    stream_id: u64,
+    frame: SseFrame,
+    tx: &Sender<BackendEvent>,
+) {
     match frame.event.as_str() {
         "snapshot" => {
             if let Ok(record) = serde_json::from_str::<ReviewRecord>(&frame.data) {
-                let _ = tx.send(BackendEvent::SseSnapshot(Box::new(record)));
+                let _ = tx.send(BackendEvent::SseSnapshot {
+                    stream_id,
+                    review: Box::new(record),
+                });
             }
         }
         "progress" => {
-            if let Ok(ev) = serde_json::from_str::<ProgressEventPayload>(&frame.data) {
-                let _ = tx.send(BackendEvent::SseProgress(ev));
+            if let Ok(payload) = serde_json::from_str::<ProgressEventPayload>(&frame.data) {
+                let _ = tx.send(BackendEvent::SseProgress { stream_id, payload });
             }
         }
         "completed" => {
             if let Ok(record) = serde_json::from_str::<ReviewRecord>(&frame.data) {
                 let reviews = client.list_reviews().ok();
                 let _ = tx.send(BackendEvent::SseCompleted {
+                    stream_id,
                     review: Box::new(record),
                     reviews,
                 });
             }
         }
         "finding_status" => {
-            if let Ok(ev) = serde_json::from_str::<FindingStatusEventPayload>(&frame.data) {
-                let _ = tx.send(BackendEvent::SseFindingStatus(Box::new(ev)));
+            if let Ok(payload) = serde_json::from_str::<FindingStatusEventPayload>(&frame.data) {
+                let _ = tx.send(BackendEvent::SseFindingStatus {
+                    stream_id,
+                    payload: Box::new(payload),
+                });
             }
         }
         "chat" => {
-            if let Ok(ev) = serde_json::from_str::<ChatEventPayload>(&frame.data) {
-                let _ = tx.send(BackendEvent::SseChat(ev));
+            if let Ok(payload) = serde_json::from_str::<ChatEventPayload>(&frame.data) {
+                let _ = tx.send(BackendEvent::SseChat { stream_id, payload });
             }
         }
         "error" => {
-            if let Ok(ev) = serde_json::from_str::<ReviewErrorEventPayload>(&frame.data) {
-                let _ = tx.send(BackendEvent::SseReviewError(ev));
+            if let Ok(payload) = serde_json::from_str::<ReviewErrorEventPayload>(&frame.data) {
+                let _ = tx.send(BackendEvent::SseReviewError { stream_id, payload });
             }
         }
         _ => {}
@@ -451,4 +577,92 @@ fn read_bounded_body(resp: ureq::Response) -> Result<String, String> {
         return Err("Backend response exceeded 4 MB safety limit".to_string());
     }
     String::from_utf8(buf).map_err(|_| "Backend response was not valid UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Cursor};
+
+    struct ChunkedTimeoutReader {
+        chunks: Vec<io::Result<Vec<u8>>>,
+        idx: usize,
+        pos: usize,
+    }
+
+    impl Read for ChunkedTimeoutReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.idx < self.chunks.len() {
+                match &self.chunks[self.idx] {
+                    Err(err) => {
+                        let kind = err.kind();
+                        self.idx += 1;
+                        return Err(io::Error::new(kind, "simulated transient error"));
+                    }
+                    Ok(bytes) => {
+                        if self.pos >= bytes.len() {
+                            self.idx += 1;
+                            self.pos = 0;
+                            continue;
+                        }
+                        let n = (bytes.len() - self.pos).min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[self.pos..self.pos + n]);
+                        self.pos += n;
+                        return Ok(n);
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn streams_multiline_sse_and_preserves_partial_lines_across_timeouts() {
+        let reader_inner = ChunkedTimeoutReader {
+            chunks: vec![
+                Ok(b": heartbeat comment\n".to_vec()),
+                Ok(b"event: progress\ndata: {\"part".to_vec()),
+                Err(io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(b"\":1}\ndata: line2\n\n".to_vec()),
+                Ok(b"data: default-event\n\n".to_vec()),
+            ],
+            idx: 0,
+            pos: 0,
+        };
+        let mut reader = BufReader::new(reader_inner);
+        let stop = AtomicBool::new(false);
+        let mut frames = Vec::new();
+        stream_sse_frames(&mut reader, &stop, |f| frames.push(f));
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].event, "progress");
+        assert_eq!(frames[0].data, "{\"part\":1}\nline2");
+        assert_eq!(frames[1].event, "message");
+        assert_eq!(frames[1].data, "default-event");
+    }
+
+    #[test]
+    fn discards_oversized_sse_event_without_dispatching_truncated_payload() {
+        let huge = "a".repeat(MAX_SSE_EVENT_BYTES + 128);
+        let stream = format!("event: snapshot\ndata: {huge}\n\nevent: progress\ndata: ok\n\n");
+        let mut reader = BufReader::new(Cursor::new(stream.into_bytes()));
+        let stop = AtomicBool::new(false);
+        let mut frames = Vec::new();
+        stream_sse_frames(&mut reader, &stop, |f| frames.push(f));
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event, "progress");
+        assert_eq!(frames[0].data, "ok");
+    }
+
+    #[test]
+    fn encodes_dot_segments_and_reserved_characters() {
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        let encoded = encode_path_segment("src/auth.gleam:10:security:token-leak");
+        assert!(encoded.contains("%2F"));
+        assert!(encoded.contains("%3A"));
+        assert!(!encoded.contains('/'));
+    }
 }

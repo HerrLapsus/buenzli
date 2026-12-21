@@ -1,16 +1,26 @@
 use std::collections::BTreeSet;
 
+use ratatui::widgets::ListState;
+
 use crate::api::BackendEvent;
 use crate::models::{
     CodeSnippet, ConfigResponse, Finding, HealthResponse, ReviewRecord, ReviewSummary,
     RunnerSource, StartReviewPayload,
 };
 
+pub const MAX_OSC52_RAW_BYTES: usize = 74_994;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
     ChatInput,
     Launcher,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseAction {
+    Subscribe(String),
+    Stop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +159,12 @@ pub struct App {
     pub config: Option<ConfigResponse>,
     pub connect_error: Option<String>,
     pub sse_connected: bool,
+    pub active_stream_id: u64,
 
     pub reviews: Vec<ReviewSummary>,
     pub active_review: Option<ReviewRecord>,
     pub selected_index: usize,
+    pub list_state: ListState,
     pub detail_scroll: u16,
 
     pub facet_filter: Option<String>,
@@ -162,6 +174,7 @@ pub struct App {
 
     pub input_mode: InputMode,
     pub chat_input: String,
+    pub chat_target: Option<(String, String)>,
     pub chat_runner_idx: usize,
     pub chat_busy: bool,
     pub status_busy: bool,
@@ -181,9 +194,11 @@ impl App {
             config: None,
             connect_error: None,
             sse_connected: false,
+            active_stream_id: 0,
             reviews: Vec::new(),
             active_review: None,
             selected_index: 0,
+            list_state: ListState::default(),
             detail_scroll: 0,
             facet_filter: None,
             model_filter: None,
@@ -191,6 +206,7 @@ impl App {
             hide_settled: false,
             input_mode: InputMode::Normal,
             chat_input: String::new(),
+            chat_target: None,
             chat_runner_idx: 0,
             chat_busy: false,
             status_busy: false,
@@ -205,6 +221,12 @@ impl App {
     pub fn next_seq(&mut self) -> u64 {
         self.load_seq = self.load_seq.saturating_add(1);
         self.load_seq
+    }
+
+    pub fn next_stream_id(&mut self) -> u64 {
+        self.active_stream_id = self.active_stream_id.saturating_add(1);
+        self.sse_connected = false;
+        self.active_stream_id
     }
 
     pub fn active_review_id(&self) -> Option<&str> {
@@ -251,8 +273,12 @@ impl App {
         let len = self.filtered_findings().len();
         if len == 0 {
             self.selected_index = 0;
-        } else if self.selected_index >= len {
-            self.selected_index = len - 1;
+            self.list_state.select(None);
+        } else {
+            if self.selected_index >= len {
+                self.selected_index = len - 1;
+            }
+            self.list_state.select(Some(self.selected_index));
         }
     }
 
@@ -260,6 +286,7 @@ impl App {
         let len = self.filtered_findings().len();
         if len > 0 && self.selected_index + 1 < len {
             self.selected_index += 1;
+            self.list_state.select(Some(self.selected_index));
             self.detail_scroll = 0;
         }
     }
@@ -267,8 +294,19 @@ impl App {
     pub fn select_prev(&mut self) {
         if self.selected_index > 0 {
             self.selected_index -= 1;
+            self.list_state.select(Some(self.selected_index));
             self.detail_scroll = 0;
         }
+    }
+
+    pub fn reset_filters_and_selection(&mut self) {
+        self.facet_filter = None;
+        self.model_filter = None;
+        self.agreement_filter = AgreementFilter::All;
+        self.selected_index = 0;
+        self.detail_scroll = 0;
+        self.list_state = ListState::default();
+        self.clamp_selection();
     }
 
     pub fn cycle_facet_filter(&mut self) {
@@ -290,6 +328,7 @@ impl App {
         };
         self.selected_index = 0;
         self.detail_scroll = 0;
+        self.clamp_selection();
     }
 
     pub fn available_models_in_review(&self) -> Vec<String> {
@@ -319,12 +358,14 @@ impl App {
         };
         self.selected_index = 0;
         self.detail_scroll = 0;
+        self.clamp_selection();
     }
 
     pub fn cycle_agreement_filter(&mut self) {
         self.agreement_filter = self.agreement_filter.next();
         self.selected_index = 0;
         self.detail_scroll = 0;
+        self.clamp_selection();
     }
 
     pub fn toggle_hide_settled(&mut self) {
@@ -396,10 +437,11 @@ impl App {
         }
     }
 
-    /// Returns `Some(new_review_id)` whenever the caller should (re)subscribe SSE.
-    pub fn apply_event(&mut self, event: BackendEvent) -> Option<String> {
+    /// Applies an asynchronous backend event and returns an optional SSE lifecycle command.
+    pub fn apply_event(&mut self, event: BackendEvent) -> Option<SseAction> {
         match event {
             BackendEvent::Connected {
+                seq,
                 health,
                 config,
                 reviews,
@@ -409,23 +451,32 @@ impl App {
                 self.config = Some(*config);
                 self.connect_error = None;
                 self.reviews = reviews;
+                if seq != self.load_seq {
+                    return None;
+                }
                 if let Some(rev) = initial_review {
                     let rev = *rev;
                     let rev_id = rev.id.clone();
                     self.active_review = Some(rev);
-                    self.selected_index = 0;
-                    self.detail_scroll = 0;
+                    self.reset_filters_and_selection();
                     self.notice = Some(format!("Loaded review {rev_id}"));
-                    return Some(rev_id);
+                    return Some(SseAction::Subscribe(rev_id));
                 } else {
+                    self.active_review = None;
+                    self.reset_filters_and_selection();
                     self.notice = Some("Connected. Press 'n' to start a new review.".to_string());
+                    return Some(SseAction::Stop);
                 }
             }
-            BackendEvent::ConnectionFailed(err) => {
+            BackendEvent::ConnectionFailed { seq, message } => {
+                if seq != self.load_seq {
+                    return None;
+                }
                 self.health = None;
                 self.sse_connected = false;
-                self.connect_error = Some(err.clone());
-                self.notice = Some(format!("Backend offline: {err}"));
+                self.connect_error = Some(message.clone());
+                self.notice = Some(format!("Backend offline: {message}"));
+                return Some(SseAction::Stop);
             }
             BackendEvent::ReviewLoaded { seq, review } => {
                 if seq != self.load_seq {
@@ -434,13 +485,14 @@ impl App {
                 let review = *review;
                 let rev_id = review.id.clone();
                 self.active_review = Some(review);
-                self.facet_filter = None;
-                self.model_filter = None;
-                self.agreement_filter = AgreementFilter::All;
-                self.selected_index = 0;
-                self.detail_scroll = 0;
+                self.reset_filters_and_selection();
                 self.notice = Some(format!("Switched to review {rev_id}"));
-                return Some(rev_id);
+                return Some(SseAction::Subscribe(rev_id));
+            }
+            BackendEvent::LoadReviewFailed { seq, message } => {
+                if seq == self.load_seq {
+                    self.notice = Some(format!("Load review failed: {message}"));
+                }
             }
             BackendEvent::ReviewStarted {
                 seq,
@@ -448,27 +500,26 @@ impl App {
                 reviews,
             } => {
                 self.launcher_busy = false;
+                if let Some(list) = reviews {
+                    self.reviews = list;
+                }
                 if seq != self.load_seq {
                     return None;
                 }
                 let review = *review;
                 let rev_id = review.id.clone();
-                self.reviews = reviews;
                 self.active_review = Some(review);
-                self.facet_filter = None;
-                self.model_filter = None;
-                self.agreement_filter = AgreementFilter::All;
-                self.selected_index = 0;
-                self.detail_scroll = 0;
+                self.reset_filters_and_selection();
                 self.input_mode = InputMode::Normal;
                 self.launcher = None;
                 self.notice = Some(format!("Started review {rev_id}"));
-                return Some(rev_id);
+                return Some(SseAction::Subscribe(rev_id));
             }
-            BackendEvent::ActionError { context, message } => {
+            BackendEvent::StartReviewFailed { seq, message } => {
                 self.launcher_busy = false;
-                self.status_busy = false;
-                self.notice = Some(format!("{context}: {message}"));
+                if seq == self.load_seq {
+                    self.notice = Some(format!("Start review failed: {message}"));
+                }
             }
             BackendEvent::StatusUpdated {
                 review_id,
@@ -478,6 +529,10 @@ impl App {
                 let response = *response;
                 self.patch_finding_status(&review_id, response.finding, response.verdict);
                 self.notice = Some("Finding status updated".to_string());
+            }
+            BackendEvent::StatusUpdateFailed { message } => {
+                self.status_busy = false;
+                self.notice = Some(format!("Status update failed: {message}"));
             }
             BackendEvent::ChatCompleted {
                 review_id,
@@ -504,22 +559,33 @@ impl App {
                     self.notice = Some(format!("Chat failed: {message}"));
                 }
             }
-            BackendEvent::SseConnected(ok) => {
-                self.sse_connected = ok;
+            BackendEvent::SseConnected {
+                stream_id,
+                connected,
+            } => {
+                if stream_id == self.active_stream_id {
+                    self.sse_connected = connected;
+                }
             }
-            BackendEvent::SseSnapshot(record) => {
-                let record = *record;
+            BackendEvent::SseSnapshot { stream_id, review } => {
+                if stream_id != self.active_stream_id {
+                    return None;
+                }
+                let record = *review;
                 if self.active_review_id() == Some(record.id.as_str()) {
                     self.active_review = Some(record);
                     self.clamp_selection();
                 }
             }
-            BackendEvent::SseProgress(ev) => {
+            BackendEvent::SseProgress { stream_id, payload } => {
+                if stream_id != self.active_stream_id {
+                    return None;
+                }
                 if let Some(rev) = &mut self.active_review {
-                    if rev.id == ev.review_id {
-                        rev.completed_tasks = ev.completed_tasks;
-                        rev.total_tasks = ev.total_tasks;
-                        rev.progress.push(ev.item);
+                    if rev.id == payload.review_id {
+                        rev.completed_tasks = payload.completed_tasks;
+                        rev.total_tasks = payload.total_tasks;
+                        rev.progress.push(payload.item);
                         if rev.progress.len() > 64 {
                             let drain = rev.progress.len() - 64;
                             rev.progress.drain(0..drain);
@@ -527,11 +593,18 @@ impl App {
                     }
                 }
             }
-            BackendEvent::SseCompleted { review, reviews } => {
-                let review = *review;
+            BackendEvent::SseCompleted {
+                stream_id,
+                review,
+                reviews,
+            } => {
                 if let Some(list) = reviews {
                     self.reviews = list;
                 }
+                if stream_id != self.active_stream_id {
+                    return None;
+                }
+                let review = *review;
                 if self.active_review_id() == Some(review.id.as_str()) {
                     let count = review.findings.len();
                     let status = review.verdict.status.clone();
@@ -543,30 +616,34 @@ impl App {
                     ));
                 }
             }
-            BackendEvent::SseFindingStatus(ev) => {
-                let ev = *ev;
+            BackendEvent::SseFindingStatus { stream_id, payload } => {
+                if stream_id != self.active_stream_id {
+                    return None;
+                }
+                let ev = *payload;
                 self.patch_finding_status(&ev.review_id, ev.finding, ev.verdict);
             }
-            BackendEvent::SseChat(ev) => {
+            BackendEvent::SseChat { stream_id, payload } => {
+                if stream_id != self.active_stream_id {
+                    return None;
+                }
                 if let Some(rev) = &mut self.active_review {
-                    if rev.id == ev.review_id {
-                        rev.chats.insert(ev.finding_id, ev.messages);
+                    if rev.id == payload.review_id {
+                        rev.chats.insert(payload.finding_id, payload.messages);
                     }
                 }
             }
-            BackendEvent::SseReviewError(ev) => {
+            BackendEvent::SseReviewError { stream_id, payload } => {
+                if stream_id != self.active_stream_id {
+                    return None;
+                }
                 if let Some(rev) = &mut self.active_review {
-                    if rev.id == ev.review_id {
+                    if rev.id == payload.review_id {
                         rev.status = "failed".to_string();
-                        rev.error = Some(ev.error.clone());
+                        rev.error = Some(payload.error.clone());
+                        self.notice = Some(format!("Review failed: {}", payload.error));
                     }
                 }
-                for summary in &mut self.reviews {
-                    if summary.id == ev.review_id {
-                        summary.status = "failed".to_string();
-                    }
-                }
-                self.notice = Some(format!("Review failed: {}", ev.error));
             }
         }
         None
@@ -578,21 +655,86 @@ impl App {
         finding: Finding,
         verdict: crate::models::Verdict,
     ) {
+        let prev_selected_id = self.selected_finding().map(|f| f.id.clone());
         if let Some(rev) = &mut self.active_review {
             if rev.id == review_id {
-                rev.verdict = verdict.clone();
+                rev.verdict = verdict;
                 if let Some(slot) = rev.findings.iter_mut().find(|f| f.id == finding.id) {
                     *slot = finding;
                 }
                 self.clamp_selection();
-            }
-        }
-        for summary in &mut self.reviews {
-            if summary.id == review_id {
-                summary.verdict = verdict.clone();
+                if self.selected_finding().map(|f| f.id.as_str()) != prev_selected_id.as_deref() {
+                    self.detail_scroll = 0;
+                }
             }
         }
     }
+}
+
+/// Strips ANSI CSI/OSC/DCS escape sequences, C0/C1 control characters, and Unicode BiDi
+/// overrides from untrusted repository/LLM strings before rendering in `ratatui`, and
+/// expands `\t` into four spaces so terminal column widths remain accurate.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\t' => out.push_str("    "),
+            '\x1b' => skip_escape_sequence(&mut chars),
+            '\u{009b}' => skip_csi_body(&mut chars),
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                skip_st_terminated(&mut chars);
+            }
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            chars.next();
+            skip_csi_body(chars);
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            chars.next();
+            skip_st_terminated(chars);
+        }
+        Some(_) => {
+            chars.next();
+        }
+        None => {}
+    }
+}
+
+fn skip_csi_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if ('@'..='~').contains(&c) {
+            break;
+        }
+    }
+}
+
+fn skip_st_terminated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' || c == '\u{009c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 pub fn source_model_key(source: &RunnerSource) -> String {
@@ -608,6 +750,19 @@ pub fn unique_model_keys(sources: &[RunnerSource]) -> Vec<String> {
         }
     }
     keys
+}
+
+pub fn distinct_model_count(sources: &[RunnerSource]) -> usize {
+    let mut count = 0usize;
+    for (idx, src) in sources.iter().enumerate() {
+        let dup = sources[..idx]
+            .iter()
+            .any(|prev| prev.runner == src.runner && prev.model == src.model);
+        if !dup {
+            count += 1;
+        }
+    }
+    count
 }
 
 pub fn safe_fence(content: &str) -> String {
@@ -691,9 +846,25 @@ pub fn format_finding_for_agent(finding: &Finding, snippet: Option<&CodeSnippet>
     out.join("\n")
 }
 
-/// Builds a terminal-portable OSC 52 clipboard escape sequence (`\x1b]52;c;<base64>\x07`).
-pub fn osc52_clipboard_sequence(text: &str) -> String {
-    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
+/// Builds a terminal-safe OSC 52 clipboard escape sequence (`\x1b]52;c;<base64>\x07`),
+/// returning `(sequence, was_truncated)` capped at `MAX_OSC52_RAW_BYTES`.
+pub fn osc52_clipboard_sequence(text: &str) -> (String, bool) {
+    let (slice, truncated) = truncate_utf8_prefix(text, MAX_OSC52_RAW_BYTES);
+    (
+        format!("\x1b]52;c;{}\x07", base64_encode(slice.as_bytes())),
+        truncated,
+    )
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -723,8 +894,8 @@ fn base64_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{encode_path_segment, parse_sse_block, validate_loopback_base_url};
-    use crate::models::{DiffLine, Verdict};
+    use crate::api::validate_loopback_base_url;
+    use crate::models::{DiffLine, RunnerCatalogEntry, Verdict};
 
     fn sample_finding(id: &str, facet: &str, multi_model: bool) -> Finding {
         let mut sources = vec![RunnerSource {
@@ -756,6 +927,44 @@ mod tests {
         }
     }
 
+    fn sample_review(id: &str, findings: Vec<Finding>) -> ReviewRecord {
+        ReviewRecord {
+            id: id.to_string(),
+            status: "completed".to_string(),
+            error: None,
+            base_ref: "main".to_string(),
+            bar: "strict".to_string(),
+            verdict: Verdict {
+                status: "blocked".to_string(),
+                reasons: vec!["major".to_string()],
+            },
+            facets: vec!["security".to_string(), "performance".to_string()],
+            runners: vec!["claude".to_string(), "openai:gpt-4.1".to_string()],
+            files_changed: 1,
+            total_tasks: 4,
+            completed_tasks: 4,
+            progress: vec![],
+            findings,
+            snippets: std::collections::HashMap::new(),
+            hint_answers: vec![],
+            takeaways: vec![],
+            failures: vec![],
+            chats: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn sanitizes_terminal_escape_sequences_control_chars_and_tabs() {
+        let hostile =
+            "ok\x1b[31mRED\x1b[0m \x1b]52;c;cHdu\x07\u{009b}2J\r\x08\u{202E}bidi\tindented";
+        let clean = sanitize_terminal_text(hostile);
+        assert_eq!(clean, "okRED bidi    indented");
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\t'));
+    }
+
     #[test]
     fn validates_loopback_urls_strictly() {
         assert_eq!(
@@ -781,53 +990,14 @@ mod tests {
     }
 
     #[test]
-    fn encodes_finding_id_path_segments() {
-        let encoded = encode_path_segment("src/auth.gleam:10:security:token-leak");
-        assert!(encoded.contains("%2F"));
-        assert!(encoded.contains("%3A"));
-        assert!(!encoded.contains('/'));
-    }
-
-    #[test]
-    fn parses_sse_blocks_and_ignores_comments() {
-        let lines = vec![
-            ": heartbeat".to_string(),
-            "event: progress".to_string(),
-            "data: {\"ok\":true}".to_string(),
-        ];
-        let frame = parse_sse_block(&lines).expect("expected SSE frame");
-        assert_eq!(frame.event, "progress");
-        assert_eq!(frame.data, "{\"ok\":true}");
-    }
-
-    #[test]
     fn filters_consensus_and_settled_findings() {
         let mut app = App::new("http://127.0.0.1:4800".to_string());
         let mut settled = sample_finding("f2", "performance", false);
         settled.status = "dismissed".to_string();
-        app.active_review = Some(ReviewRecord {
-            id: "rev-1".to_string(),
-            status: "completed".to_string(),
-            error: None,
-            base_ref: "main".to_string(),
-            bar: "strict".to_string(),
-            verdict: Verdict {
-                status: "blocked".to_string(),
-                reasons: vec!["major".to_string()],
-            },
-            facets: vec!["security".to_string(), "performance".to_string()],
-            runners: vec!["claude".to_string(), "openai:gpt-4.1".to_string()],
-            files_changed: 1,
-            total_tasks: 4,
-            completed_tasks: 4,
-            progress: vec![],
-            findings: vec![sample_finding("f1", "security", true), settled],
-            snippets: std::collections::HashMap::new(),
-            hint_answers: vec![],
-            takeaways: vec![],
-            failures: vec![],
-            chats: std::collections::HashMap::new(),
-        });
+        app.active_review = Some(sample_review(
+            "rev-1",
+            vec![sample_finding("f1", "security", true), settled],
+        ));
 
         assert_eq!(app.filtered_findings().len(), 2);
         app.cycle_agreement_filter();
@@ -842,7 +1012,82 @@ mod tests {
     }
 
     #[test]
-    fn formats_agent_prompt_with_dynamic_fences_and_osc52() {
+    fn apply_event_enforces_load_seq_and_stream_id_isolation() {
+        let mut app = App::new("http://127.0.0.1:4800".to_string());
+        let seq1 = app.next_seq();
+        let seq2 = app.next_seq();
+
+        // Stale seq1 ReviewLoaded is ignored
+        let action = app.apply_event(BackendEvent::ReviewLoaded {
+            seq: seq1,
+            review: Box::new(sample_review("rev-old", vec![])),
+        });
+        assert_eq!(action, None);
+        assert!(app.active_review.is_none());
+
+        // Current seq2 succeeds and requests SSE subscribe
+        let action = app.apply_event(BackendEvent::ReviewLoaded {
+            seq: seq2,
+            review: Box::new(sample_review("rev-new", vec![])),
+        });
+        assert_eq!(action, Some(SseAction::Subscribe("rev-new".to_string())));
+
+        let sid = app.next_stream_id();
+        app.apply_event(BackendEvent::SseConnected {
+            stream_id: sid,
+            connected: true,
+        });
+        assert!(app.sse_connected);
+
+        // Cancelled earlier stream cannot clobber sse_connected
+        app.apply_event(BackendEvent::SseConnected {
+            stream_id: sid - 1,
+            connected: false,
+        });
+        assert!(app.sse_connected);
+
+        // StatusUpdateFailed does not clear unrelated launcher_busy
+        app.launcher_busy = true;
+        app.status_busy = true;
+        app.apply_event(BackendEvent::StatusUpdateFailed {
+            message: "404".to_string(),
+        });
+        assert!(!app.status_busy);
+        assert!(app.launcher_busy);
+    }
+
+    #[test]
+    fn launcher_validates_selection_and_defaults_blank_base_ref() {
+        let cfg = ConfigResponse {
+            default_bar: "standard".to_string(),
+            default_facets: vec!["security".to_string()],
+            default_hints: vec!["Standing hint".to_string()],
+            available_facets: vec!["security".to_string(), "performance".to_string()],
+            quality_bars: vec![
+                "lenient".to_string(),
+                "standard".to_string(),
+                "strict".to_string(),
+            ],
+            runners: vec![RunnerCatalogEntry {
+                spec: "claude".to_string(),
+                configured: true,
+            }],
+        };
+        let mut launcher = LauncherState::from_config(&cfg);
+        launcher.base_ref = "   ".to_string();
+        let payload = launcher.build_payload(vec!["f1".to_string()]).unwrap();
+        assert_eq!(payload.base_ref, "main");
+        assert_eq!(payload.bar, "standard");
+        assert_eq!(payload.facets, vec!["security"]);
+        assert_eq!(payload.runners, vec!["claude"]);
+        assert!(payload.hints.is_empty());
+
+        launcher.selected_facets = vec![false, false];
+        assert!(launcher.build_payload(vec![]).is_err());
+    }
+
+    #[test]
+    fn formats_agent_prompt_base64_padding_and_osc52_cap() {
         let finding = sample_finding("f1", "security", true);
         let snippet = CodeSnippet {
             path: "src/auth.gleam".to_string(),
@@ -859,6 +1104,18 @@ mod tests {
         assert!(text.contains("MAJOR (security)"));
         assert!(text.contains("+io.println(token)"));
         assert!(text.contains("````\n```gleam"));
-        assert_eq!(osc52_clipboard_sequence("hi"), "\x1b]52;c;aGk=\x07");
+
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"hi"), "aGk=");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+
+        let (small_seq, small_trunc) = osc52_clipboard_sequence("hi");
+        assert_eq!(small_seq, "\x1b]52;c;aGk=\x07");
+        assert!(!small_trunc);
+
+        let huge = "x".repeat(MAX_OSC52_RAW_BYTES + 500);
+        let (_big_seq, big_trunc) = osc52_clipboard_sequence(&huge);
+        assert!(big_trunc);
     }
 }

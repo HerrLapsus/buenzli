@@ -1,15 +1,18 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{source_model_key, unique_model_keys, App, InputMode};
+use crate::app::{
+    distinct_model_count, sanitize_terminal_text, source_model_key, unique_model_keys, App,
+    InputMode,
+};
 use crate::models::{CodeSnippet, Finding};
 
 const SWISS_RED: Color = Color::Rgb(213, 43, 30);
 
-pub fn render(frame: &mut Frame, app: &App) {
+pub fn render(frame: &mut Frame, app: &mut App) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -17,20 +20,27 @@ pub fn render(frame: &mut Frame, app: &App) {
             Constraint::Length(2),
             Constraint::Min(8),
             Constraint::Length(if app.input_mode == InputMode::ChatInput {
-                4
+                5
             } else {
                 2
             }),
         ])
         .split(frame.area());
 
-    render_header(frame, app, root[0]);
-    render_filter_bar(frame, app, root[1]);
+    let filtered_ids: Vec<String> = app
+        .filtered_findings()
+        .into_iter()
+        .map(|f| f.id.clone())
+        .collect();
+    let shown_count = filtered_ids.len();
 
-    if let Some(err) = &app.connect_error {
-        render_offline_view(frame, app, err, root[2]);
+    render_header(frame, app, root[0]);
+    render_filter_bar(frame, app, shown_count, root[1]);
+
+    if let Some(err) = app.connect_error.clone() {
+        render_offline_view(frame, app, &err, root[2]);
     } else {
-        render_split_workbench(frame, app, root[2]);
+        render_split_workbench(frame, app, &filtered_ids, root[2]);
     }
 
     render_footer(frame, app, root[3]);
@@ -54,7 +64,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     if let Some(health) = &app.health {
         spans.push(Span::styled(
-            format!("{} ", health.repo),
+            format!("{} ", sanitize_terminal_text(&health.repo)),
             Style::default().fg(Color::Cyan),
         ));
         let (conn_label, conn_color) = if app.sse_connected {
@@ -75,7 +85,10 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         };
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
-            format!(" {} ", rev.verdict.status.to_uppercase()),
+            format!(
+                " {} ",
+                sanitize_terminal_text(&rev.verdict.status).to_uppercase()
+            ),
             Style::default()
                 .bg(verdict_color)
                 .fg(Color::Black)
@@ -83,9 +96,9 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         ));
         spans.push(Span::raw(format!(
             "  {} · base:{} · bar:{} · {} file(s) · {} finding(s)",
-            rev.id,
-            rev.base_ref,
-            rev.bar,
+            sanitize_terminal_text(&rev.id),
+            sanitize_terminal_text(&rev.base_ref),
+            sanitize_terminal_text(&rev.bar),
             rev.files_changed,
             rev.findings.len()
         )));
@@ -113,11 +126,18 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(header, area);
 }
 
-fn render_filter_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let facet = app.facet_filter.as_deref().unwrap_or("all");
-    let model = app.model_filter.as_deref().unwrap_or("all");
+fn render_filter_bar(frame: &mut Frame, app: &App, shown: usize, area: Rect) {
+    let facet = app
+        .facet_filter
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .unwrap_or_else(|| "all".to_string());
+    let model = app
+        .model_filter
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .unwrap_or_else(|| "all".to_string());
     let settled = if app.hide_settled { "hidden" } else { "shown" };
-    let shown = app.filtered_findings().len();
     let total = app
         .active_review
         .as_ref()
@@ -151,8 +171,11 @@ fn render_offline_view(frame: &mut Frame, app: &App, err: &str, area: Rect) {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(format!("Endpoint: {}", app.api_base)),
-        Line::from(format!("Error:    {err}")),
+        Line::from(format!(
+            "Endpoint: {}",
+            sanitize_terminal_text(&app.api_base)
+        )),
+        Line::from(format!("Error:    {}", sanitize_terminal_text(err))),
         Line::from(""),
         Line::from("Start the local loopback server in your repository:"),
         Line::from(Span::styled(
@@ -169,27 +192,55 @@ fn render_offline_view(frame: &mut Frame, app: &App, err: &str, area: Rect) {
     frame.render_widget(panel, area);
 }
 
-fn render_split_workbench(frame: &mut Frame, app: &App, area: Rect) {
+fn render_split_workbench(frame: &mut Frame, app: &mut App, filtered_ids: &[String], area: Rect) {
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(area);
 
-    render_finding_list(frame, app, panes[0]);
-    render_finding_detail(frame, app, panes[1]);
+    render_finding_list(frame, app, filtered_ids, panes[0]);
+    render_finding_detail(frame, app, filtered_ids, panes[1]);
 }
 
-fn render_finding_list(frame: &mut Frame, app: &App, area: Rect) {
-    let findings = app.filtered_findings();
-    if findings.is_empty() {
-        let msg = match &app.active_review {
-            None => "No review loaded.\n\nPress 'n' to launch a multi-facet review.",
-            Some(rev) if rev.status == "running" => {
-                "Specialist agents are reviewing your diff...\nProgress streams live over SSE."
+fn render_finding_list(frame: &mut Frame, app: &mut App, filtered_ids: &[String], area: Rect) {
+    if filtered_ids.is_empty() {
+        let mut lines: Vec<Line> = Vec::new();
+        match &app.active_review {
+            None => {
+                lines.push(Line::from("No review loaded."));
+                lines.push(Line::from(""));
+                lines.push(Line::from("Press 'n' to launch a multi-facet review."));
             }
-            Some(_) => "No findings match the active filters.",
-        };
-        let empty = Paragraph::new(msg).wrap(Wrap { trim: false }).block(
+            Some(rev) if rev.status == "running" => {
+                lines.push(Line::from("Specialist agents are reviewing your diff..."));
+                lines.push(Line::from("Progress streams live over SSE:"));
+                lines.push(Line::from(""));
+                for item in rev.progress.iter().rev().take(6).rev() {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "• {} ({}): {}",
+                            sanitize_terminal_text(&item.source.facet),
+                            sanitize_terminal_text(&source_model_key(&item.source)),
+                            sanitize_terminal_text(&item.detail)
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+            Some(rev) if rev.status == "failed" => {
+                lines.push(Line::from(Span::styled(
+                    "Review failed:",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+                if let Some(err) = &rev.error {
+                    lines.push(Line::from(sanitize_terminal_text(err)));
+                }
+            }
+            Some(_) => {
+                lines.push(Line::from("No findings match the active filters."));
+            }
+        }
+        let empty = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
             Block::default()
                 .title(" Findings ")
                 .borders(Borders::ALL)
@@ -199,58 +250,71 @@ fn render_finding_list(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let items: Vec<ListItem> = findings
+    let Some(rev) = &app.active_review else {
+        return;
+    };
+    let items: Vec<ListItem> = filtered_ids
         .iter()
+        .filter_map(|id| rev.findings.iter().find(|f| &f.id == id))
         .map(|f| {
             let sev_style = severity_style(&f.severity);
-            let models = unique_model_keys(&f.sources);
-            let consensus = if models.len() > 1 {
-                format!(" ×{}", models.len())
+            let model_count = distinct_model_count(&f.sources);
+            let consensus = if model_count > 1 {
+                format!(" ×{model_count}")
             } else {
                 String::new()
             };
             let status_tag = if f.status == "open" {
                 String::new()
             } else {
-                format!(" [{}]", f.status.to_uppercase())
+                format!(" [{}]", sanitize_terminal_text(&f.status).to_uppercase())
             };
             let line1 = Line::from(vec![
                 Span::styled(format!(" {} ", short_severity(&f.severity)), sev_style),
-                Span::raw(format!(" {}{}{}", f.facet, consensus, status_tag)),
+                Span::raw(format!(
+                    " {}{}{}",
+                    sanitize_terminal_text(&f.facet),
+                    consensus,
+                    status_tag
+                )),
             ]);
             let line2 = Line::from(Span::styled(
-                f.title.clone(),
+                sanitize_terminal_text(&f.title),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
             let line3 = Line::from(Span::styled(
-                format!("{}:{}-{}", f.path, f.start_line, f.end_line),
+                format!(
+                    "{}:{}-{}",
+                    sanitize_terminal_text(&f.path),
+                    f.start_line,
+                    f.end_line
+                ),
                 Style::default().fg(Color::DarkGray),
             ));
             ListItem::new(vec![line1, line2, line3])
         })
         .collect();
 
-    let mut state = ListState::default();
-    state.select(Some(app.selected_index));
+    app.list_state.select(Some(app.selected_index));
 
     let list = List::new(items)
         .block(
             Block::default()
-                .title(format!(" Findings ({}) ", findings.len()))
+                .title(format!(" Findings ({}) ", filtered_ids.len()))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray)),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(42, 32, 36))
+                .add_modifier(Modifier::REVERSED)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
 
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_stateful_widget(list, area, &mut app.list_state);
 }
 
-fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
+fn render_finding_detail(frame: &mut Frame, app: &mut App, filtered_ids: &[String], area: Rect) {
     let Some(rev) = &app.active_review else {
         let placeholder = Paragraph::new("Select or start a review ('n').").block(
             Block::default()
@@ -262,8 +326,31 @@ fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let Some(finding) = app.selected_finding() else {
+    let selected = filtered_ids
+        .get(app.selected_index)
+        .and_then(|id| rev.findings.iter().find(|f| &f.id == id));
+
+    let Some(finding) = selected else {
         let mut lines = Vec::new();
+        if let Some(err) = &rev.error {
+            lines.push(Line::from(Span::styled(
+                format!("Review Error: {}", sanitize_terminal_text(err)),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+        }
+        if !rev.verdict.reasons.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Verdict Reasons:",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for reason in &rev.verdict.reasons {
+                lines.push(Line::from(format!("- {}", sanitize_terminal_text(reason))));
+            }
+            lines.push(Line::from(""));
+        }
         if !rev.failures.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Runner / Facet Failures:",
@@ -272,9 +359,9 @@ fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
             for fail in &rev.failures {
                 lines.push(Line::from(format!(
                     "- {} ({}): {}",
-                    source_model_key(&fail.source),
-                    fail.source.facet,
-                    fail.reason
+                    sanitize_terminal_text(&source_model_key(&fail.source)),
+                    sanitize_terminal_text(&fail.source.facet),
+                    sanitize_terminal_text(&fail.reason)
                 )));
             }
             lines.push(Line::from(""));
@@ -287,7 +374,11 @@ fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             )));
             for ha in &rev.hint_answers {
-                lines.push(Line::from(format!("- {}: {}", ha.hint, ha.answer)));
+                lines.push(Line::from(format!(
+                    "- {}: {}",
+                    sanitize_terminal_text(&ha.hint),
+                    sanitize_terminal_text(&ha.answer)
+                )));
             }
             lines.push(Line::from(""));
         }
@@ -299,12 +390,14 @@ fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             )));
             for t in &rev.takeaways {
-                lines.push(Line::from(format!("- {t}")));
+                lines.push(Line::from(format!("- {}", sanitize_terminal_text(t))));
             }
         }
         if lines.is_empty() {
             lines.push(Line::from("No finding selected."));
         }
+        let max_scroll = lines.len().saturating_sub(1) as u16;
+        app.detail_scroll = app.detail_scroll.min(max_scroll);
         let panel = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((app.detail_scroll, 0))
@@ -321,6 +414,8 @@ fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
     let snippet = rev.snippets.get(&finding.id);
     let chat = rev.chats.get(&finding.id).map(Vec::as_slice).unwrap_or(&[]);
     let lines = build_detail_lines(finding, snippet, chat);
+    let max_scroll = lines.len().saturating_sub(1) as u16;
+    app.detail_scroll = app.detail_scroll.min(max_scroll);
 
     let panel = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
@@ -334,23 +429,29 @@ fn render_finding_detail(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(panel, area);
 }
 
-fn build_detail_lines<'a>(
-    finding: &'a Finding,
-    snippet: Option<&'a CodeSnippet>,
-    chat: &'a [crate::models::ChatTurn],
-) -> Vec<Line<'a>> {
-    let mut lines: Vec<Line<'a>> = Vec::new();
-    let models = unique_model_keys(&finding.sources);
+fn build_detail_lines(
+    finding: &Finding,
+    snippet: Option<&CodeSnippet>,
+    chat: &[crate::models::ChatTurn],
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let models: Vec<String> = unique_model_keys(&finding.sources)
+        .into_iter()
+        .map(|m| sanitize_terminal_text(&m))
+        .collect();
 
     lines.push(Line::from(vec![
         Span::styled(
-            format!(" {} ", finding.severity.to_uppercase()),
+            format!(
+                " {} ",
+                sanitize_terminal_text(&finding.severity).to_uppercase()
+            ),
             severity_style(&finding.severity),
         ),
         Span::raw(format!(
             "  {}  [{}]",
-            finding.facet,
-            finding.status.to_uppercase()
+            sanitize_terminal_text(&finding.facet),
+            sanitize_terminal_text(&finding.status).to_uppercase()
         )),
         if models.len() > 1 {
             Span::styled(
@@ -364,7 +465,7 @@ fn build_detail_lines<'a>(
         },
     ]));
     lines.push(Line::from(Span::styled(
-        finding.title.as_str(),
+        sanitize_terminal_text(&finding.title),
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
@@ -372,7 +473,11 @@ fn build_detail_lines<'a>(
     lines.push(Line::from(Span::styled(
         format!(
             "{}:{}-{}  |  impact:{}  likelihood:{}",
-            finding.path, finding.start_line, finding.end_line, finding.impact, finding.likelihood
+            sanitize_terminal_text(&finding.path),
+            finding.start_line,
+            finding.end_line,
+            sanitize_terminal_text(&finding.impact),
+            sanitize_terminal_text(&finding.likelihood)
         ),
         Style::default().fg(Color::Cyan),
     )));
@@ -390,7 +495,7 @@ fn build_detail_lines<'a>(
                 .add_modifier(Modifier::BOLD),
         )));
         for row in finding.rationale.lines() {
-            lines.push(Line::from(row));
+            lines.push(Line::from(sanitize_terminal_text(row)));
         }
         lines.push(Line::from(""));
     }
@@ -406,7 +511,9 @@ fn build_detail_lines<'a>(
             lines.push(Line::from(Span::styled(
                 format!(
                     "--- {} (L{}-L{}) ---",
-                    snip.path, snip.start_line, snip.end_line
+                    sanitize_terminal_text(&snip.path),
+                    snip.start_line,
+                    snip.end_line
                 ),
                 Style::default().fg(Color::DarkGray),
             )));
@@ -429,7 +536,10 @@ fn build_detail_lines<'a>(
                         format!("{old_s} {new_s} "),
                         Style::default().fg(Color::DarkGray),
                     ),
-                    Span::styled(format!("{marker}{}", diff_line.content), style),
+                    Span::styled(
+                        format!("{marker}{}", sanitize_terminal_text(&diff_line.content)),
+                        style,
+                    ),
                 ]));
             }
         }
@@ -452,7 +562,7 @@ fn build_detail_lines<'a>(
             )));
             for row in suggestion.lines() {
                 lines.push(Line::from(Span::styled(
-                    format!("  {row}"),
+                    format!("  {}", sanitize_terminal_text(row)),
                     Style::default().fg(Color::Green),
                 )));
             }
@@ -483,7 +593,7 @@ fn build_detail_lines<'a>(
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             )));
             for row in turn.content.lines() {
-                lines.push(Line::from(format!("  {row}")));
+                lines.push(Line::from(format!("  {}", sanitize_terminal_text(row))));
             }
         }
     }
@@ -500,19 +610,26 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             .unwrap_or("(finding default)");
         let status = if app.chat_busy { " [Asking...]" } else { "" };
         let title = format!(
-            " Chat (runner: {runner_label} · Tab switch · Enter send · Esc cancel){status} "
+            " Chat (runner: {} · Tab switch · Enter send · Esc cancel){status} ",
+            sanitize_terminal_text(runner_label)
         );
-        let input = Paragraph::new(app.chat_input.as_str()).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
-        );
+        let input = Paragraph::new(sanitize_terminal_text(&app.chat_input))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            );
         frame.render_widget(input, area);
         return;
     }
 
-    let notice = app.notice.as_deref().unwrap_or("");
+    let notice = app
+        .notice
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .unwrap_or_default();
     let lines = vec![
         Line::from(Span::styled(
             " j/k:select  J/K:scroll  f:facet  m:model  g:agree  h:settled  a/d/x/o:status  c:chat  y:copy  n:new  r:review  R:reload  q:quit",
@@ -548,7 +665,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     lines.push(Line::from(vec![
         focus_mark(0),
         Span::styled("Base Ref: ", Style::default().fg(Color::Yellow)),
-        Span::raw(launcher.base_ref.as_str()),
+        Span::raw(sanitize_terminal_text(&launcher.base_ref)),
     ]));
     lines.push(Line::from(vec![
         focus_mark(1),
@@ -565,7 +682,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     lines.push(Line::from(vec![
         focus_mark(2),
         Span::styled("Quality Bar (Space): ", Style::default().fg(Color::Yellow)),
-        Span::raw(launcher.current_bar()),
+        Span::raw(sanitize_terminal_text(launcher.current_bar())),
     ]));
 
     let facet_summary: Vec<String> = launcher
@@ -579,7 +696,11 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
             } else {
                 ""
             };
-            format!("{cur}[{}]{f}", if on { "x" } else { " " })
+            format!(
+                "{cur}[{}]{}",
+                if on { "x" } else { " " },
+                sanitize_terminal_text(f)
+            )
         })
         .collect();
     lines.push(Line::from(vec![
@@ -606,7 +727,11 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
                 ""
             };
             let warn = if configured { "" } else { "(!)" };
-            format!("{cur}[{}]{r}{warn}", if on { "x" } else { " " })
+            format!(
+                "{cur}[{}]{}{warn}",
+                if on { "x" } else { " " },
+                sanitize_terminal_text(r)
+            )
         })
         .collect();
     lines.push(Line::from(vec![
@@ -633,7 +758,7 @@ fn render_launcher_modal(frame: &mut Frame, app: &App) {
     lines.push(Line::from(vec![
         focus_mark(5),
         Span::styled("Extra Hint: ", Style::default().fg(Color::Yellow)),
-        Span::raw(launcher.extra_hint.as_str()),
+        Span::raw(sanitize_terminal_text(&launcher.extra_hint)),
     ]));
     lines.push(Line::from(""));
     if app.launcher_busy {

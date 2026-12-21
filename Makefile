@@ -26,6 +26,7 @@ check: fmt-check lint test
 build:
 	cd backend && gleam build
 	cd apps/desktop && npm run build
+	cd apps/tui && cargo build
 
 dev-backend:
 	cd backend && gleam run -- serve --repo .. --port 4800
