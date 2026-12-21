@@ -11,6 +11,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import gleam/uri
 
 pub type RunnerSpec {
   ClaudeCli(model: Option(String))
@@ -46,54 +47,9 @@ pub fn parse_spec(raw: String) -> Result(RunnerSpec, String) {
         }
         Error(Nil) -> #(string.lowercase(trimmed), None)
       }
-      case name, model_opt {
-        "claude", m -> Ok(ClaudeCli(model: m))
-        "codex", m -> Ok(CodexCli(model: m))
-        "gemini-cli", m -> Ok(GeminiCli(model: m))
-        "anthropic", Some(model) ->
-          Ok(AnthropicApi(model: model, api_key_env: "ANTHROPIC_API_KEY"))
-        "anthropic", None ->
-          Ok(AnthropicApi(
-            model: "claude-sonnet-4-20250514",
-            api_key_env: "ANTHROPIC_API_KEY",
-          ))
-        "openai", Some(model) ->
-          Ok(OpenAiApi(
-            model: model,
-            api_key_env: "OPENAI_API_KEY",
-            base_url: default_openai_base_url,
-          ))
-        "openai", None ->
-          Ok(OpenAiApi(
-            model: "gpt-4.1",
-            api_key_env: "OPENAI_API_KEY",
-            base_url: default_openai_base_url,
-          ))
-        "openai-compat", Some(model) -> {
-          let base = case envoy.get("BUENZLI_OPENAI_BASE_URL") {
-            Ok(url) if url != "" -> string.trim(url)
-            _ -> "http://127.0.0.1:11434"
-          }
-          Ok(OpenAiApi(
-            model: model,
-            api_key_env: "BUENZLI_OPENAI_API_KEY",
-            base_url: base,
-          ))
-        }
-        "openai-compat", None ->
-          Error(
-            "openai-compat runner requires a model name (e.g. openai-compat:qwen2.5-coder)",
-          )
-        "gemini", Some(model) ->
-          Ok(GeminiApi(model: model, api_key_env: "GEMINI_API_KEY"))
-        "gemini", None ->
-          Ok(GeminiApi(model: "gemini-2.5-pro", api_key_env: "GEMINI_API_KEY"))
-        _, _ ->
-          Error(
-            "Unknown runner '"
-            <> trimmed
-            <> "'. Supported: claude, codex, gemini-cli, anthropic:<model>, openai:<model>, openai-compat:<model>, gemini:<model>",
-          )
+      case validate_optional_model(model_opt) {
+        Error(err) -> Error(err)
+        Ok(valid_model) -> parse_validated_spec(trimmed, name, valid_model)
       }
     }
   }
@@ -130,37 +86,48 @@ pub fn build_cli_invocation(
       )
     False ->
       case spec {
-        ClaudeCli(model) -> {
-          let base = [
-            "-p",
-            prompt_text,
-            "--output-format",
-            "text",
-            "--permission-mode",
-            "plan",
-          ]
-          let args = case model {
-            Some(m) -> list.append(base, ["--model", m])
-            None -> base
+        ClaudeCli(model) ->
+          case validate_optional_model(model) {
+            Error(err) -> Error(err)
+            Ok(valid_model) -> {
+              let base = [
+                "--print",
+                "--output-format",
+                "text",
+                "--permission-mode",
+                "plan",
+              ]
+              let with_model = case valid_model {
+                Some(m) -> list.append(base, ["--model", m])
+                None -> base
+              }
+              Ok(#("claude", list.append(with_model, ["--", prompt_text])))
+            }
           }
-          Ok(#("claude", args))
-        }
-        CodexCli(model) -> {
-          let base = ["exec", "--sandbox", "read-only"]
-          let with_model = case model {
-            Some(m) -> list.append(base, ["--model", m])
-            None -> base
+        CodexCli(model) ->
+          case validate_optional_model(model) {
+            Error(err) -> Error(err)
+            Ok(valid_model) -> {
+              let base = ["exec", "--sandbox", "read-only"]
+              let with_model = case valid_model {
+                Some(m) -> list.append(base, ["--model", m])
+                None -> base
+              }
+              Ok(#("codex", list.append(with_model, ["--", prompt_text])))
+            }
           }
-          Ok(#("codex", list.append(with_model, [prompt_text])))
-        }
-        GeminiCli(model) -> {
-          let base = ["-p", prompt_text]
-          let args = case model {
-            Some(m) -> list.append(base, ["--model", m])
-            None -> base
+        GeminiCli(model) ->
+          case validate_optional_model(model) {
+            Error(err) -> Error(err)
+            Ok(valid_model) -> {
+              let base = ["--approval-mode", "plan", "--prompt=" <> prompt_text]
+              let args = case valid_model {
+                Some(m) -> list.append(base, ["--model", m])
+                None -> base
+              }
+              Ok(#("gemini", args))
+            }
           }
-          Ok(#("gemini", args))
-        }
         AnthropicApi(_, _) | OpenAiApi(_, _, _) | GeminiApi(_, _) ->
           Error("Expected CLI runner spec, got HTTP API runner")
       }
@@ -186,30 +153,34 @@ pub fn execute(
   }
 }
 
-pub fn validate_api_base_url(url: String) -> Result(String, String) {
+pub fn validate_api_base_url(raw_url: String) -> Result(String, String) {
   let trimmed =
-    url
+    raw_url
     |> string.trim
     |> strip_trailing_slash
-  case
-    string.starts_with(trimmed, "https://")
-    || is_loopback_http(trimmed, "http://127.0.0.1")
-    || is_loopback_http(trimmed, "http://localhost")
-    || is_loopback_http(trimmed, "http://[::1]")
-  {
-    True -> Ok(trimmed)
-    False ->
-      Error(
-        "Refusing to send API credentials over non-HTTPS non-loopback URL: "
-        <> trimmed,
-      )
+  case uri.parse(trimmed) {
+    Error(Nil) -> Error("Invalid API base URL")
+    Ok(parsed) ->
+      case parsed.userinfo, parsed.query, parsed.fragment {
+        Some(_), _, _ -> Error("API base URL must not contain credentials")
+        _, Some(_), _ | _, _, Some(_) ->
+          Error("API base URL must not contain query parameters or fragments")
+        None, None, None ->
+          case parsed.scheme, parsed.host {
+            Some("https"), Some(host) if host != "" -> Ok(trimmed)
+            Some("http"), Some(host) ->
+              case is_loopback_host(string.lowercase(host)) {
+                True -> Ok(trimmed)
+                False ->
+                  Error(
+                    "Refusing to send API credentials over plaintext non-loopback HTTP host: "
+                    <> host,
+                  )
+              }
+            _, _ -> Error("API base URL must use https:// or loopback http://")
+          }
+      }
   }
-}
-
-fn is_loopback_http(url: String, prefix: String) -> Bool {
-  url == prefix
-  || string.starts_with(url, prefix <> ":")
-  || string.starts_with(url, prefix <> "/")
 }
 
 pub fn extract_anthropic_text(body: String) -> Result(String, String) {
@@ -295,6 +266,127 @@ pub fn extract_gemini_text(body: String) -> Result(String, String) {
   }
 }
 
+fn parse_validated_spec(
+  trimmed: String,
+  name: String,
+  model_opt: Option(String),
+) -> Result(RunnerSpec, String) {
+  case name, model_opt {
+    "claude", m -> Ok(ClaudeCli(model: m))
+    "codex", m -> Ok(CodexCli(model: m))
+    "gemini-cli", m -> Ok(GeminiCli(model: m))
+    "anthropic", Some(model) ->
+      Ok(AnthropicApi(model: model, api_key_env: "ANTHROPIC_API_KEY"))
+    "anthropic", None ->
+      Ok(AnthropicApi(
+        model: "claude-sonnet-4-20250514",
+        api_key_env: "ANTHROPIC_API_KEY",
+      ))
+    "openai", Some(model) ->
+      Ok(OpenAiApi(
+        model: model,
+        api_key_env: "OPENAI_API_KEY",
+        base_url: default_openai_base_url,
+      ))
+    "openai", None ->
+      Ok(OpenAiApi(
+        model: "gpt-4.1",
+        api_key_env: "OPENAI_API_KEY",
+        base_url: default_openai_base_url,
+      ))
+    "openai-compat", Some(model) -> {
+      let base = case envoy.get("BUENZLI_OPENAI_BASE_URL") {
+        Ok(url) ->
+          case string.trim(url) {
+            "" -> "http://127.0.0.1:11434"
+            clean -> clean
+          }
+        Error(Nil) -> "http://127.0.0.1:11434"
+      }
+      Ok(OpenAiApi(
+        model: model,
+        api_key_env: "BUENZLI_OPENAI_API_KEY",
+        base_url: base,
+      ))
+    }
+    "openai-compat", None ->
+      Error(
+        "openai-compat runner requires a model name (e.g. openai-compat:qwen2.5-coder)",
+      )
+    "gemini", Some(model) ->
+      case validate_gemini_model(model) {
+        Ok(clean) -> Ok(GeminiApi(model: clean, api_key_env: "GEMINI_API_KEY"))
+        Error(err) -> Error(err)
+      }
+    "gemini", None ->
+      Ok(GeminiApi(model: "gemini-2.5-pro", api_key_env: "GEMINI_API_KEY"))
+    _, _ ->
+      Error(
+        "Unknown runner '"
+        <> trimmed
+        <> "'. Supported: claude, codex, gemini-cli, anthropic:<model>, openai:<model>, openai-compat:<model>, gemini:<model>",
+      )
+  }
+}
+
+fn validate_optional_model(
+  model_opt: Option(String),
+) -> Result(Option(String), String) {
+  case model_opt {
+    None -> Ok(None)
+    Some(model) ->
+      case validate_model_id(model) {
+        Ok(valid) -> Ok(Some(valid))
+        Error(err) -> Error(err)
+      }
+  }
+}
+
+fn validate_model_id(model: String) -> Result(String, String) {
+  let clean = string.trim(model)
+  case
+    clean == ""
+    || string.starts_with(clean, "-")
+    || string.contains(clean, "..")
+    || !all_allowed_model_chars(clean, True)
+  {
+    True -> Error("Invalid model identifier: " <> model)
+    False -> Ok(clean)
+  }
+}
+
+fn validate_gemini_model(model: String) -> Result(String, String) {
+  let clean = string.trim(model)
+  case
+    clean == ""
+    || string.starts_with(clean, "-")
+    || string.contains(clean, "..")
+    || !all_allowed_model_chars(clean, False)
+  {
+    True -> Error("Invalid Gemini model identifier: " <> model)
+    False -> Ok(clean)
+  }
+}
+
+fn all_allowed_model_chars(text: String, allow_colon_slash: Bool) -> Bool {
+  text
+  |> string.to_utf_codepoints
+  |> list.all(fn(cp) {
+    let code = string.utf_codepoint_to_int(cp)
+    { code >= 48 && code <= 57 }
+    || { code >= 65 && code <= 90 }
+    || { code >= 97 && code <= 122 }
+    || code == 45
+    || code == 46
+    || code == 95
+    || { allow_colon_slash && { code == 58 || code == 47 } }
+  })
+}
+
+fn is_loopback_host(host: String) -> Bool {
+  host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
 fn execute_cli(
   spec: RunnerSpec,
   prompt_text: String,
@@ -376,8 +468,17 @@ fn execute_openai(
     Ok(clean_base) -> {
       let is_loopback = string.starts_with(clean_base, "http://")
       let auth_headers = case envoy.get(key_env) {
-        Ok(key) if key != "" -> Ok([#("authorization", "Bearer " <> key)])
-        _ ->
+        Ok(raw_key) ->
+          case string.trim(raw_key) {
+            "" ->
+              case is_loopback {
+                True -> Ok([])
+                False ->
+                  Error("Environment variable " <> key_env <> " is empty")
+              }
+            key -> Ok([#("authorization", "Bearer " <> key)])
+          }
+        Error(Nil) ->
           case is_loopback {
             True -> Ok([])
             False -> Error("Missing required environment variable: " <> key_env)
@@ -400,7 +501,10 @@ fn execute_openai(
               ),
             ])
             |> json.to_string
-          let endpoint = clean_base <> "/v1/chat/completions"
+          let endpoint = case string.ends_with(clean_base, "/v1") {
+            True -> clean_base <> "/chat/completions"
+            False -> clean_base <> "/v1/chat/completions"
+          }
           case post_json(endpoint, headers, payload, timeout_ms) {
             Error(err) -> Error(err)
             Ok(body) -> extract_openai_text(body)
@@ -417,7 +521,7 @@ fn execute_gemini(
   prompt_text: String,
   timeout_ms: Int,
 ) -> Result(String, String) {
-  case validate_model_segment(model) {
+  case validate_gemini_model(model) {
     Error(err) -> Error(err)
     Ok(clean_model) ->
       case require_api_key(key_env) {
@@ -461,20 +565,6 @@ fn execute_gemini(
   }
 }
 
-fn validate_model_segment(model: String) -> Result(String, String) {
-  let clean = string.trim(model)
-  case
-    clean == ""
-    || string.contains(clean, "/")
-    || string.contains(clean, "?")
-    || string.contains(clean, "#")
-    || string.contains(clean, "..")
-  {
-    True -> Error("Invalid Gemini model identifier: " <> model)
-    False -> Ok(clean)
-  }
-}
-
 fn require_api_key(env_name: String) -> Result(String, String) {
   case envoy.get(env_name) {
     Ok(key) ->
@@ -493,7 +583,7 @@ fn post_json(
   timeout_ms: Int,
 ) -> Result(String, String) {
   case request.to(url) {
-    Error(Nil) -> Error("Invalid API URL: " <> url)
+    Error(Nil) -> Error("Invalid API endpoint URL")
     Ok(base_req) -> {
       let req =
         base_req
@@ -504,6 +594,7 @@ fn post_json(
       let config =
         httpc.configure()
         |> httpc.verify_tls(True)
+        |> httpc.follow_redirects(False)
         |> httpc.timeout(int.max(timeout_ms, 1000))
       case httpc.dispatch(config, req) {
         Error(err) -> Error("HTTP request failed: " <> string.inspect(err))
@@ -531,9 +622,9 @@ fn strip_trailing_slash(url: String) -> String {
 }
 
 fn truncate_error(text: String) -> String {
-  let clean = string.trim(text)
-  case string.length(clean) > 240 {
-    True -> string.slice(clean, 0, 240) <> "..."
-    False -> clean
+  let clipped = string.slice(string.trim(text), 0, 241)
+  case string.length(clipped) > 240 {
+    True -> string.slice(clipped, 0, 240) <> "..."
+    False -> clipped
   }
 }

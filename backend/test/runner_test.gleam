@@ -21,26 +21,46 @@ pub fn parse_runner_specs_covers_all_supported_runners_test() {
     Error(_) -> True
     Ok(_) -> False
   }
+  assert case runner.parse_spec("claude:--dangerously-skip-permissions") {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  assert case runner.parse_spec("gemini:..%2fsecret") {
+    Error(_) -> True
+    Ok(_) -> False
+  }
 }
 
-pub fn build_cli_invocation_uses_readonly_official_flags_and_enforces_limit_test() {
+pub fn build_cli_invocation_uses_readonly_official_flags_and_separators_test() {
   let assert Ok(#("claude", claude_args)) =
-    runner.build_cli_invocation(ClaudeCli(Some("sonnet")), "review diff")
+    runner.build_cli_invocation(ClaudeCli(Some("sonnet")), "-review diff")
   assert claude_args
     == [
-      "-p",
-      "review diff",
+      "--print",
       "--output-format",
       "text",
       "--permission-mode",
       "plan",
       "--model",
       "sonnet",
+      "--",
+      "-review diff",
     ]
 
   let assert Ok(#("codex", codex_args)) =
-    runner.build_cli_invocation(CodexCli(None), "review diff")
-  assert codex_args == ["exec", "--sandbox", "read-only", "review diff"]
+    runner.build_cli_invocation(CodexCli(None), "-review diff")
+  assert codex_args == ["exec", "--sandbox", "read-only", "--", "-review diff"]
+
+  let assert Ok(#("gemini", gemini_args)) =
+    runner.build_cli_invocation(GeminiCli(Some("2.5-pro")), "-review diff")
+  assert gemini_args
+    == [
+      "--approval-mode",
+      "plan",
+      "--prompt=-review diff",
+      "--model",
+      "2.5-pro",
+    ]
 
   let huge = string.repeat("x", 25_000)
   assert case runner.build_cli_invocation(ClaudeCli(None), huge) {
@@ -49,11 +69,11 @@ pub fn build_cli_invocation_uses_readonly_official_flags_and_enforces_limit_test
   }
 }
 
-pub fn validate_api_base_url_blocks_plaintext_remote_hosts_test() {
+pub fn validate_api_base_url_blocks_plaintext_userinfo_and_malformed_hosts_test() {
   assert runner.validate_api_base_url("https://api.openai.com/")
     == Ok("https://api.openai.com")
-  assert runner.validate_api_base_url("http://127.0.0.1:11434/")
-    == Ok("http://127.0.0.1:11434")
+  assert runner.validate_api_base_url("http://127.0.0.1:11434/v1/")
+    == Ok("http://127.0.0.1:11434/v1")
   assert runner.validate_api_base_url("http://localhost:4000")
     == Ok("http://localhost:4000")
   assert case runner.validate_api_base_url("http://example.com") {
@@ -61,6 +81,20 @@ pub fn validate_api_base_url_blocks_plaintext_remote_hosts_test() {
     Ok(_) -> False
   }
   assert case runner.validate_api_base_url("http://localhost.evil.com") {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  assert case runner.validate_api_base_url("http://127.0.0.1:80@evil.com") {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  assert case
+    runner.validate_api_base_url("https://user:secret@api.openai.com")
+  {
+    Error(msg) -> !string.contains(msg, "secret")
+    Ok(_) -> False
+  }
+  assert case runner.validate_api_base_url("https:///empty-host") {
     Error(_) -> True
     Ok(_) -> False
   }
