@@ -65,16 +65,11 @@ pub fn decode_facet_output(
   }
 }
 
-pub fn encode_review_json(
-  findings: List(Finding),
+pub fn encode_verdict(
   verdict: BarVerdict,
-  bar: QualityBar,
-  snippets: List(CodeSnippet),
-  hint_answers: List(HintAnswer),
-  takeaways: List(String),
   failures: List(#(RunnerSource, String)),
-) -> String {
-  let verdict_json = case verdict, failures {
+) -> json.Json {
+  case verdict, failures {
     Blocked(reasons), _ ->
       json.object([
         #("status", json.string("blocked")),
@@ -94,6 +89,18 @@ pub fn encode_review_json(
         #("reasons", json.array([], json.string)),
       ])
   }
+}
+
+pub fn encode_review_json(
+  findings: List(Finding),
+  verdict: BarVerdict,
+  bar: QualityBar,
+  snippets: List(CodeSnippet),
+  hint_answers: List(HintAnswer),
+  takeaways: List(String),
+  failures: List(#(RunnerSource, String)),
+) -> String {
+  let verdict_json = encode_verdict(verdict, failures)
 
   json.object([
     #("bar", json.string(review.bar_label(bar))),
@@ -400,7 +407,7 @@ fn convert_finding(
   }
 }
 
-fn encode_finding(finding: Finding) -> json.Json {
+pub fn encode_finding(finding: Finding) -> json.Json {
   json.object([
     #("id", json.string(finding.id)),
     #("path", json.string(finding.location.path)),
@@ -418,7 +425,7 @@ fn encode_finding(finding: Finding) -> json.Json {
   ])
 }
 
-fn encode_source(source: RunnerSource) -> json.Json {
+pub fn encode_source(source: RunnerSource) -> json.Json {
   let #(kind, name) = runner_kind_fields(source.kind)
   json.object([
     #("kind", json.string(kind)),
@@ -435,7 +442,7 @@ fn runner_kind_fields(kind: RunnerKind) -> #(String, String) {
   }
 }
 
-fn status_label(status: FindingStatus) -> String {
+pub fn status_label(status: FindingStatus) -> String {
   case status {
     Open -> "open"
     Accepted -> "accepted"
@@ -444,7 +451,17 @@ fn status_label(status: FindingStatus) -> String {
   }
 }
 
-fn encode_snippet(snippet: CodeSnippet) -> json.Json {
+pub fn parse_status(raw: String) -> Result(FindingStatus, Nil) {
+  case string.lowercase(string.trim(raw)) {
+    "open" -> Ok(Open)
+    "accepted" -> Ok(Accepted)
+    "dismissed" -> Ok(Dismissed)
+    "fixed" -> Ok(Fixed)
+    _ -> Error(Nil)
+  }
+}
+
+pub fn encode_snippet(snippet: CodeSnippet) -> json.Json {
   json.object([
     #("path", json.string(snippet.path)),
     #("start_line", json.int(snippet.start_line)),
@@ -467,14 +484,14 @@ fn encode_diff_line(line: DiffLine) -> json.Json {
   ])
 }
 
-fn encode_hint_answer(item: HintAnswer) -> json.Json {
+pub fn encode_hint_answer(item: HintAnswer) -> json.Json {
   json.object([
     #("hint", json.string(item.hint)),
     #("answer", json.string(item.answer)),
   ])
 }
 
-fn encode_failure(entry: #(RunnerSource, String)) -> json.Json {
+pub fn encode_failure(entry: #(RunnerSource, String)) -> json.Json {
   let #(source, reason) = entry
   json.object([
     #("source", encode_source(source)),

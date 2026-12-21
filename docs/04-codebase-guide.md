@@ -21,7 +21,8 @@
 | `backend/src/buenzli/git.gleam` | Gleam | Isolated `git merge-base` + `git diff --no-ext-diff --no-textconv`, symlink-safe bounded `.buenzli.yml` & `AGENTS.md`/`CLAUDE.md`/`docs/*.md` loader | **Phase 1 Done** |
 | `backend/src/buenzli/render.gleam` | Gleam | Pure Markdown renderer (verdict, provenance, inline referenced code hunks, hint answers, takeaways, failures) + dry-run summary | **Phase 1 Done** |
 | `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` flag parser & end-to-end execution pipeline (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`) | **Phase 1 Done** |
-| `backend/src/buenzli/server.gleam` | Gleam | Local loopback HTTP/SSE API (`mist` + `wisp`) | Phase 2 |
+| `backend/src/buenzli/state.gleam` | Gleam | Bounded OTP review state & monitored SSE pub-sub actor (findings, status updates, per-finding chat history) | **Phase 2 Done** |
+| `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, DNS-rebinding & Origin guards, `buenzli serve`) | **Phase 2 Done** |
 | `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop UI (filters, inline hunks, model comparison, chat) | Skeleton (Phase 2) |
 | `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton (Phase 2) |
 | `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client over loopback HTTP/SSE API | Phase 2 |
