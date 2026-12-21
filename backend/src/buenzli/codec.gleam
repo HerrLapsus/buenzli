@@ -72,17 +72,26 @@ pub fn encode_review_json(
   snippets: List(CodeSnippet),
   hint_answers: List(HintAnswer),
   takeaways: List(String),
+  failures: List(#(RunnerSource, String)),
 ) -> String {
-  let verdict_json = case verdict {
-    Ready ->
-      json.object([
-        #("status", json.string("ready")),
-        #("reasons", json.array([], json.string)),
-      ])
-    Blocked(reasons) ->
+  let verdict_json = case verdict, failures {
+    Blocked(reasons), _ ->
       json.object([
         #("status", json.string("blocked")),
         #("reasons", json.array(reasons, json.string)),
+      ])
+    Ready, [_, ..] ->
+      json.object([
+        #("status", json.string("incomplete")),
+        #(
+          "reasons",
+          json.array(["One or more review facets failed"], json.string),
+        ),
+      ])
+    Ready, [] ->
+      json.object([
+        #("status", json.string("ready")),
+        #("reasons", json.array([], json.string)),
       ])
   }
 
@@ -93,6 +102,7 @@ pub fn encode_review_json(
     #("snippets", json.array(snippets, encode_snippet)),
     #("hint_answers", json.array(hint_answers, encode_hint_answer)),
     #("takeaways", json.array(takeaways, json.string)),
+    #("failures", json.array(failures, encode_failure)),
   ])
   |> json.to_string
 }
@@ -461,5 +471,13 @@ fn encode_hint_answer(item: HintAnswer) -> json.Json {
   json.object([
     #("hint", json.string(item.hint)),
     #("answer", json.string(item.answer)),
+  ])
+}
+
+fn encode_failure(entry: #(RunnerSource, String)) -> json.Json {
+  let #(source, reason) = entry
+  json.object([
+    #("source", encode_source(source)),
+    #("reason", json.string(reason)),
   ])
 }

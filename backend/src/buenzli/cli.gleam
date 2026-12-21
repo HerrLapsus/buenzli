@@ -5,7 +5,9 @@ import buenzli/git
 import buenzli/orchestrator.{OrchestratorConfig}
 import buenzli/prompt.{PromptInput}
 import buenzli/render
-import buenzli/review.{type Facet, type QualityBar, Blocked, Ready}
+import buenzli/review.{
+  type BarVerdict, type Facet, type QualityBar, Blocked, Ready,
+}
 import buenzli/runner.{type RunnerSpec, ClaudeCli}
 import gleam/int
 import gleam/io
@@ -13,7 +15,6 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/set
 import gleam/string
-import simplifile
 
 pub type ReviewOptions {
   ReviewOptions(
@@ -43,6 +44,8 @@ pub type Command {
 
 pub const app_version = "0.1.0"
 
+const max_settle_file_bytes = 524_288
+
 pub fn default_review_options() -> ReviewOptions {
   ReviewOptions(
     repo_dir: ".",
@@ -68,13 +71,29 @@ pub fn parse_args(args: List(String)) -> Result(Command, String) {
     [] | ["help"] | ["--help"] | ["-h"] -> Ok(Help)
     ["version"] | ["--version"] | ["-V"] -> Ok(Version)
     ["review", ..rest] ->
-      case parse_review_flags(rest, default_review_options()) {
-        Ok(opts) ->
-          Ok(Review(ReviewOptions(..opts, hints: list.reverse(opts.hints))))
-        Error(err) -> Error(err)
+      case list.any(rest, fn(a) { a == "--help" || a == "-h" }) {
+        True -> Ok(Help)
+        False ->
+          case parse_review_flags(rest, default_review_options()) {
+            Ok(opts) ->
+              Ok(Review(ReviewOptions(..opts, hints: list.reverse(opts.hints))))
+            Error(err) -> Error(err)
+          }
       }
     [other, ..] ->
       Error("Unknown command '" <> other <> "'. Run `buenzli help` for usage.")
+  }
+}
+
+pub fn exit_code_for(
+  require_ready: Bool,
+  verdict: BarVerdict,
+  failure_count: Int,
+) -> Int {
+  case require_ready, verdict, failure_count > 0 {
+    True, Blocked(_), _ -> 3
+    True, Ready, True -> 2
+    _, _, _ -> 0
   }
 }
 
@@ -86,7 +105,7 @@ pub fn help_text() -> String {
   <> "  buenzli review [options]\n"
   <> "  buenzli help\n"
   <> "  buenzli version\n\n"
-  <> "Review options:\n"
+  <> "Review options (default diffs tracked/staged working-tree changes from merge-base):\n"
   <> "  --repo <dir>             Repository path (default: .)\n"
   <> "  --base <ref>             Git base ref to diff against (default: main)\n"
   <> "  --committed              Diff base...HEAD only (ignore working tree)\n"
@@ -100,7 +119,7 @@ pub fn help_text() -> String {
   <> "  --concurrency <n>        Max parallel BEAM facet workers (default: 4)\n"
   <> "  --timeout <ms>           Per-facet timeout in milliseconds (default: 120000)\n"
   <> "  --json                   Emit structured JSON instead of Markdown\n"
-  <> "  --require-ready          Exit with code 3 when quality bar is blocked\n"
+  <> "  --require-ready          Exit 3 if blocked by quality bar, or 2 if any runner/facet fails\n"
   <> "  --dry-run                Parse diff/config and print review plan without calling runners"
 }
 
@@ -128,16 +147,15 @@ fn execute_review(opts: ReviewOptions) -> Int {
       io.println_error("buenzli: " <> err)
       1
     }
-    Ok(#(repo_cfg, files, context_docs, settled_ids)) -> {
+    Ok(#(repo_cfg, files, settled_ids)) -> {
       let active_facets = option.unwrap(opts.facets, repo_cfg.facets)
       let active_bar = option.unwrap(opts.bar, repo_cfg.bar)
       let all_hints = list.append(repo_cfg.hints, opts.hints)
 
       case opts.dry_run {
         True -> {
-          let runner_labels =
-            opts.runners
-            |> list.map(format_runner_spec)
+          let context_docs = git.load_context_docs(opts.repo_dir)
+          let runner_labels = list.map(opts.runners, format_runner_spec)
           let ctx_paths = list.map(context_docs, fn(d) { d.path })
           io.println(render.render_dry_run(
             opts.base_ref,
@@ -162,14 +180,23 @@ fn execute_review(opts: ReviewOptions) -> Int {
                 )
               let rendered = case opts.json_output {
                 True ->
-                  codec.encode_review_json([], Ready, active_bar, [], [], [])
+                  codec.encode_review_json(
+                    [],
+                    Ready,
+                    active_bar,
+                    [],
+                    [],
+                    [],
+                    [],
+                  )
                 False ->
                   render.render_markdown(empty_result, Ready, active_bar, [])
               }
               io.println(rendered)
               0
             }
-            _ ->
+            _ -> {
+              let context_docs = git.load_context_docs(opts.repo_dir)
               run_live_review(
                 opts,
                 repo_cfg,
@@ -180,6 +207,7 @@ fn execute_review(opts: ReviewOptions) -> Int {
                 active_bar,
                 all_hints,
               )
+            }
           }
       }
     }
@@ -203,7 +231,10 @@ fn run_live_review(
       max_concurrency: opts.concurrency,
       timeout_ms: opts.timeout_ms,
     )
-  let inner_timeout = int.max(opts.timeout_ms - 500, 1000)
+  let inner_timeout = case opts.timeout_ms > 1500 {
+    True -> opts.timeout_ms - 500
+    False -> opts.timeout_ms
+  }
   let raw_result =
     orchestrator.run(
       orch_cfg,
@@ -234,6 +265,17 @@ fn run_live_review(
   let rendered = case opts.json_output {
     True -> {
       let snippets = render.collect_snippets(findings, files, 3)
+      list.each(final_result.failures, fn(entry) {
+        let #(src, reason) = entry
+        io.println_error(
+          "buenzli: facet failed ("
+          <> review.facet_label(src.facet)
+          <> "/"
+          <> src.model
+          <> "): "
+          <> reason,
+        )
+      })
       codec.encode_review_json(
         findings,
         verdict,
@@ -241,25 +283,19 @@ fn run_live_review(
         snippets,
         final_result.hint_answers,
         final_result.takeaways,
+        final_result.failures,
       )
     }
     False -> render.render_markdown(final_result, verdict, active_bar, files)
   }
   io.println(rendered)
 
-  case opts.require_ready, verdict, final_result.failures {
-    True, Blocked(_), _ -> 3
-    True, Ready, [_, ..] -> 2
-    _, _, _ -> 0
-  }
+  exit_code_for(opts.require_ready, verdict, list.length(final_result.failures))
 }
 
 fn prepare_review(
   opts: ReviewOptions,
-) -> Result(
-  #(config.Config, List(diff.FileDiff), List(prompt.ContextDoc), List(String)),
-  String,
-) {
+) -> Result(#(config.Config, List(diff.FileDiff), List(String)), String) {
   case git.load_repo_config(opts.repo_dir) {
     Error(err) -> Error(err)
     Ok(repo_cfg) ->
@@ -273,8 +309,7 @@ fn prepare_review(
                 raw_diff
                 |> diff.parse
                 |> config.filter_files(repo_cfg)
-              let context_docs = git.load_context_docs(opts.repo_dir)
-              Ok(#(repo_cfg, files, context_docs, settled_ids))
+              Ok(#(repo_cfg, files, settled_ids))
             }
           }
       }
@@ -285,12 +320,9 @@ fn load_settled(path_opt: Option(String)) -> Result(List(String), String) {
   case path_opt {
     None -> Ok([])
     Some(path) ->
-      case simplifile.read(path) {
+      case git.read_bounded_regular_file(path, max_settle_file_bytes) {
         Ok(raw) -> codec.decode_settled_ids(raw)
-        Error(err) ->
-          Error(
-            "Failed to read settle file " <> path <> ": " <> string.inspect(err),
-          )
+        Error(err) -> Error(err)
       }
   }
 }
@@ -402,12 +434,17 @@ fn parse_facets_csv(csv: String) -> Result(List(Facet), String) {
   case parts {
     [] -> Error("--facets must specify at least one facet")
     _ ->
-      list.try_map(parts, fn(part) {
-        case review.parse_facet(part) {
-          Ok(f) -> Ok(f)
-          Error(Nil) -> Error("Invalid facet in --facets: " <> part)
-        }
-      })
+      case
+        list.try_map(parts, fn(part) {
+          case review.parse_facet(part) {
+            Ok(f) -> Ok(f)
+            Error(Nil) -> Error("Invalid facet in --facets: " <> part)
+          }
+        })
+      {
+        Ok(facets) -> Ok(list.unique(facets))
+        Error(err) -> Error(err)
+      }
   }
 }
 
@@ -419,7 +456,11 @@ fn parse_runners_csv(csv: String) -> Result(List(RunnerSpec), String) {
     |> list.filter(fn(s) { s != "" })
   case parts {
     [] -> Error("--runners must specify at least one runner")
-    _ -> list.try_map(parts, runner.parse_spec)
+    _ ->
+      case list.try_map(parts, runner.parse_spec) {
+        Ok(runners) -> Ok(list.unique(runners))
+        Error(err) -> Error(err)
+      }
   }
 }
 

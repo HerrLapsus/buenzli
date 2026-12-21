@@ -2,9 +2,11 @@ import buenzli/codec.{type HintAnswer}
 import buenzli/diff.{type CodeSnippet, type FileDiff}
 import buenzli/orchestrator.{type RunResult}
 import buenzli/review.{
-  type BarVerdict, type Finding, type QualityBar, type RunnerSource, Blocked,
-  Cli, HttpApi, Ready,
+  type BarVerdict, type Finding, type FindingStatus, type QualityBar,
+  type RunnerSource, Accepted, Blocked, Cli, Dismissed, Fixed, HttpApi, Open,
+  Ready,
 }
+import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -15,9 +17,10 @@ pub fn collect_snippets(
   files: List(FileDiff),
   context_lines: Int,
 ) -> List(CodeSnippet) {
+  let file_index = index_files(files)
   findings
   |> list.filter_map(fn(f) {
-    case diff.extract_snippet(files, f.location, context_lines) {
+    case extract_from_index(file_index, f.location, context_lines) {
       Some(snippet) -> Ok(snippet)
       None -> Error(Nil)
     }
@@ -31,21 +34,29 @@ pub fn render_markdown(
   bar: QualityBar,
   files: List(FileDiff),
 ) -> String {
-  let verdict_header = case verdict {
-    Ready -> "# buenzli Review — READY (bar: " <> review.bar_label(bar) <> ")"
-    Blocked(reasons) ->
+  let file_index = index_files(files)
+  let verdict_header = case verdict, result.failures {
+    Blocked(reasons), _ ->
       "# buenzli Review — BLOCKED (bar: "
       <> review.bar_label(bar)
       <> ", "
       <> int.to_string(list.length(reasons))
       <> " blocking)"
+    Ready, [_, ..] ->
+      "# buenzli Review — INCOMPLETE (bar: "
+      <> review.bar_label(bar)
+      <> ", "
+      <> int.to_string(list.length(result.failures))
+      <> " facet failures)"
+    Ready, [] ->
+      "# buenzli Review — READY (bar: " <> review.bar_label(bar) <> ")"
   }
 
   let sections =
     [
       Some(verdict_header),
       render_summaries(result.summaries),
-      Some(render_findings(result.findings, files)),
+      Some(render_findings(result.findings, file_index)),
       render_hint_answers(result.hint_answers),
       render_takeaways(result.takeaways),
       render_failures(result.failures),
@@ -117,6 +128,28 @@ pub fn render_dry_run(
   <> file_lines
 }
 
+fn index_files(files: List(FileDiff)) -> Dict(String, FileDiff) {
+  list.fold(files, dict.new(), fn(acc, file) {
+    dict.insert(acc, normalize_key(file.path), file)
+  })
+}
+
+fn extract_from_index(
+  index: Dict(String, FileDiff),
+  location: review.CodeLocation,
+  context_lines: Int,
+) -> Option(CodeSnippet) {
+  case dict.get(index, normalize_key(location.path)) {
+    Ok(file) -> diff.extract_snippet([file], location, context_lines)
+    Error(Nil) -> None
+  }
+}
+
+fn normalize_key(path: String) -> String {
+  let loc = review.normalize_location(path, 1, 1)
+  loc.path
+}
+
 fn render_summaries(
   summaries: List(#(RunnerSource, String)),
 ) -> Option(String) {
@@ -135,13 +168,16 @@ fn render_summaries(
   }
 }
 
-fn render_findings(findings: List(Finding), files: List(FileDiff)) -> String {
+fn render_findings(
+  findings: List(Finding),
+  file_index: Dict(String, FileDiff),
+) -> String {
   case findings {
     [] -> "## Findings\nNo findings reported."
     _ -> {
       let cards =
         findings
-        |> list.map(fn(finding) { render_finding_card(finding, files) })
+        |> list.map(fn(finding) { render_finding_card(finding, file_index) })
         |> string.join("\n\n---\n\n")
       "## Findings ("
       <> int.to_string(list.length(findings))
@@ -151,7 +187,10 @@ fn render_findings(findings: List(Finding), files: List(FileDiff)) -> String {
   }
 }
 
-fn render_finding_card(finding: Finding, files: List(FileDiff)) -> String {
+fn render_finding_card(
+  finding: Finding,
+  file_index: Dict(String, FileDiff),
+) -> String {
   let sources_text =
     finding.sources
     |> list.map(format_source)
@@ -162,12 +201,15 @@ fn render_finding_card(finding: Finding, files: List(FileDiff)) -> String {
     <> int.to_string(finding.location.start_line)
     <> "-"
     <> int.to_string(finding.location.end_line)
+  let status_tag = format_status_tag(finding.status)
   let header =
     "### ["
     <> string.uppercase(review.severity_label(finding.severity))
     <> " / "
     <> review.facet_label(finding.facet)
-    <> "] "
+    <> "]"
+    <> status_tag
+    <> " "
     <> finding.title
   let meta =
     "- **Location:** `"
@@ -185,12 +227,15 @@ fn render_finding_card(finding: Finding, files: List(FileDiff)) -> String {
     "" -> None
     text -> Some(text)
   }
-  let snippet = case diff.extract_snippet(files, finding.location, 3) {
+  let snippet = case extract_from_index(file_index, finding.location, 3) {
     Some(s) -> Some(diff.format_snippet(s))
     None -> None
   }
   let suggestion = case finding.suggestion {
-    Some(code) -> Some("**Suggested Fix:**\n```\n" <> code <> "\n```")
+    Some(code) -> {
+      let fence = safe_code_fence(code)
+      Some("**Suggested Fix:**\n" <> fence <> "\n" <> code <> "\n" <> fence)
+    }
     None -> None
   }
 
@@ -202,6 +247,28 @@ fn render_finding_card(finding: Finding, files: List(FileDiff)) -> String {
     }
   })
   |> string.join("\n\n")
+}
+
+fn format_status_tag(status: FindingStatus) -> String {
+  case status {
+    Open -> ""
+    Accepted -> " [ACCEPTED]"
+    Dismissed -> " [SETTLED/DISMISSED]"
+    Fixed -> " [FIXED]"
+  }
+}
+
+fn safe_code_fence(code: String) -> String {
+  let max_ticks = max_backtick_run(code, 0, 0)
+  string.repeat("`", int.max(3, max_ticks + 1))
+}
+
+fn max_backtick_run(rest: String, current: Int, best: Int) -> Int {
+  case string.pop_grapheme(rest) {
+    Error(Nil) -> int.max(current, best)
+    Ok(#("`", tail)) -> max_backtick_run(tail, current + 1, best)
+    Ok(#(_, tail)) -> max_backtick_run(tail, 0, int.max(current, best))
+  }
 }
 
 fn render_hint_answers(answers: List(HintAnswer)) -> Option(String) {

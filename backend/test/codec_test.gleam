@@ -69,6 +69,7 @@ pub fn encode_review_json_and_settled_roundtrip_test() {
       [snippet],
       [HintAnswer("Any leaks?", "Yes on line 5.")],
       ["Secrets must not log"],
+      [],
     )
 
   let summary_decoder = {
@@ -87,6 +88,10 @@ pub fn encode_review_json_and_settled_roundtrip_test() {
       decode.list(decode.at(["path"], decode.string)),
     )
     use takeaways <- decode.field("takeaways", decode.list(decode.string))
+    use failures <- decode.field(
+      "failures",
+      decode.list(decode.at(["reason"], decode.string)),
+    )
     decode.success(#(
       bar,
       status,
@@ -94,6 +99,7 @@ pub fn encode_review_json_and_settled_roundtrip_test() {
       finding_titles,
       snippet_paths,
       takeaways,
+      failures,
     ))
   }
 
@@ -106,7 +112,17 @@ pub fn encode_review_json_and_settled_roundtrip_test() {
       ["Leak"],
       ["src/a.gleam"],
       ["Secrets must not log"],
+      [],
     )
+
+  let incomplete_json =
+    codec.encode_review_json([], review.Ready, Strict, [], [], [], [
+      #(source, "Facet timed out"),
+    ])
+  let assert Ok(incomplete_parsed) =
+    json.parse(incomplete_json, summary_decoder)
+  assert incomplete_parsed.1 == "incomplete"
+  assert incomplete_parsed.6 == ["Facet timed out"]
 
   let ids = ["src/a.gleam:5:security:leak", "src/b.gleam:2:sloppiness:dead"]
   let assert Ok(decoded_ids) =

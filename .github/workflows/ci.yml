@@ -44,6 +44,7 @@ jobs:
         run: gleam test
 
       - name: CLI smoke test (dogfood dry-run)
+        shell: bash
         run: gleam run -- review --repo .. --base HEAD --dry-run
 
   desktop:

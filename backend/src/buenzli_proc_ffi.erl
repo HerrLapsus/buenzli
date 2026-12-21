@@ -2,7 +2,10 @@
 -export([run_command/5, monotonic_ms/0, halt_code/1]).
 
 halt_code(Code) ->
-    erlang:halt(Code).
+    init:stop(Code),
+    receive
+        after infinity -> ok
+    end.
 
 monotonic_ms() ->
     erlang:monotonic_time(millisecond).
