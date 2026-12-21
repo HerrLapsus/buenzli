@@ -1,35 +1,4 @@
-export interface RunnerSourceLike {
-  runner: string;
-  model: string;
-  facet: string;
-}
-
-export interface FindingLike {
-  id: string;
-  path: string;
-  start_line: number;
-  end_line: number;
-  facet: string;
-  severity: string;
-  impact: string;
-  likelihood: string;
-  title: string;
-  rationale: string;
-  suggestion: string | null;
-  sources: RunnerSourceLike[];
-}
-
-export interface DiffLineLike {
-  kind: "added" | "removed" | "context";
-  content: string;
-}
-
-export interface CodeSnippetLike {
-  path: string;
-  start_line: number;
-  end_line: number;
-  lines: DiffLineLike[];
-}
+import type { CodeSnippet, Finding, RunnerSource } from "./types";
 
 export const DEFAULT_API_BASE = "http://127.0.0.1:4800";
 
@@ -59,11 +28,15 @@ export function resolveApiBase(configured?: string): string {
   return DEFAULT_API_BASE;
 }
 
-export function sourceModelKey(source: RunnerSourceLike): string {
+export function sourceModelKey(
+  source: Pick<RunnerSource, "runner" | "model">,
+): string {
   return `${source.runner}/${source.model}`;
 }
 
-export function uniqueModelKeys(sources: RunnerSourceLike[]): string[] {
+export function uniqueModelKeys(
+  sources: ReadonlyArray<Pick<RunnerSource, "runner" | "model">>,
+): string[] {
   const seen = new Set<string>();
   for (const s of sources) {
     seen.add(sourceModelKey(s));
@@ -71,7 +44,7 @@ export function uniqueModelKeys(sources: RunnerSourceLike[]): string[] {
   return Array.from(seen);
 }
 
-export function isConsensusFinding(finding: Pick<FindingLike, "sources">): boolean {
+export function isConsensusFinding(finding: Pick<Finding, "sources">): boolean {
   return uniqueModelKeys(finding.sources).length > 1;
 }
 
@@ -90,8 +63,8 @@ export function safeFence(content: string): string {
 }
 
 export function formatFindingForAgent(
-  finding: FindingLike,
-  snippet?: CodeSnippetLike,
+  finding: Finding,
+  snippet?: CodeSnippet,
 ): string {
   const models = uniqueModelKeys(finding.sources).join(", ");
   const lines: string[] = [

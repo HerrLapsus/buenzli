@@ -1,8 +1,8 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
-import type { ConfigResponse, QualityBar, StartReviewPayload } from "../api";
+import { For, Show, createSignal } from "solid-js";
+import type { ConfigResponse, QualityBar, StartReviewPayload } from "../types";
 
 interface ReviewLauncherProps {
-  config: ConfigResponse | null;
+  config: ConfigResponse;
   starting: boolean;
   error: string | null;
   carriedSettledIds: string[];
@@ -10,26 +10,25 @@ interface ReviewLauncherProps {
   onClose: () => void;
 }
 
+const BAR_DESCRIPTIONS: Record<QualityBar, string> = {
+  lenient: "lenient (block critical)",
+  standard: "standard (block critical + major)",
+  strict: "strict (block critical + major + minor)",
+};
+
 export function ReviewLauncher(props: ReviewLauncherProps) {
   const [baseRef, setBaseRef] = createSignal("main");
   const [committedOnly, setCommittedOnly] = createSignal(false);
-  const [bar, setBar] = createSignal<QualityBar>("strict");
-  const [selectedFacets, setSelectedFacets] = createSignal<string[]>([]);
-  const [selectedRunners, setSelectedRunners] = createSignal<string[]>(["claude"]);
+  const [bar, setBar] = createSignal<QualityBar>(props.config.default_bar);
+  const [selectedFacets, setSelectedFacets] = createSignal<string[]>([
+    ...props.config.default_facets,
+  ]);
+  const [selectedRunners, setSelectedRunners] = createSignal<string[]>([
+    props.config.runners[0]?.spec ?? "claude",
+  ]);
   const [customRunner, setCustomRunner] = createSignal("");
-  const [hintsText, setHintsText] = createSignal("");
+  const [extraHintsText, setExtraHintsText] = createSignal("");
   const [includeSettled, setIncludeSettled] = createSignal(true);
-  const [initialized, setInitialized] = createSignal(false);
-
-  createEffect(() => {
-    const cfg = props.config;
-    if (cfg && !initialized()) {
-      setBar(cfg.default_bar);
-      setSelectedFacets([...cfg.default_facets]);
-      setHintsText(cfg.default_hints.join("\n"));
-      setInitialized(true);
-    }
-  });
 
   const toggleFacet = (facet: string) => {
     const current = selectedFacets();
@@ -64,7 +63,8 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
 
   const submit = async (e: Event) => {
     e.preventDefault();
-    const hints = hintsText()
+    if (props.starting) return;
+    const extraHints = extraHintsText()
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
@@ -73,23 +73,11 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
       committed_only: committedOnly(),
       facets: selectedFacets(),
       runners: selectedRunners(),
-      hints,
+      hints: extraHints,
       bar: bar(),
       settled_ids: includeSettled() ? props.carriedSettledIds : [],
     });
   };
-
-  const availableFacets = () =>
-    props.config?.available_facets ?? [
-      "security",
-      "performance",
-      "sloppiness",
-      "architecture",
-      "correctness",
-      "contracts",
-      "tests",
-      "holistic",
-    ];
 
   return (
     <form class="launcher-panel" onSubmit={submit}>
@@ -118,9 +106,13 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
             value={bar()}
             onChange={(e) => setBar(e.currentTarget.value as QualityBar)}
           >
-            <option value="lenient">lenient (block critical)</option>
-            <option value="standard">standard (block critical + major)</option>
-            <option value="strict">strict (block critical + major + minor)</option>
+            <For each={props.config.quality_bars}>
+              {(level) => (
+                <option value={level} selected={level === bar()}>
+                  {BAR_DESCRIPTIONS[level] ?? level}
+                </option>
+              )}
+            </For>
           </select>
         </label>
 
@@ -135,9 +127,11 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
       </div>
 
       <div class="launcher-section">
-        <div class="section-label">Specialist Facets ({selectedFacets().length})</div>
+        <div class="section-label">
+          Specialist Facets ({selectedFacets().length})
+        </div>
         <div class="chip-row">
-          <For each={availableFacets()}>
+          <For each={props.config.available_facets}>
             {(facet) => (
               <button
                 type="button"
@@ -156,7 +150,7 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
           Runners / Models ({selectedRunners().length} selected — select multiple to compare)
         </div>
         <div class="chip-row">
-          <For each={props.config?.runners ?? []}>
+          <For each={props.config.runners}>
             {(entry) => (
               <button
                 type="button"
@@ -175,7 +169,7 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
           </For>
           <For
             each={selectedRunners().filter(
-              (r) => !(props.config?.runners ?? []).some((c) => c.spec === r),
+              (r) => !props.config.runners.some((c) => c.spec === r),
             )}
           >
             {(spec) => (
@@ -194,20 +188,41 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
             type="text"
             value={customRunner()}
             onInput={(e) => setCustomRunner(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addCustomRunner();
+              }
+            }}
             placeholder="Add custom runner (e.g. claude:opus, openai-compat:qwen2.5-coder)"
           />
-          <button type="button" class="btn btn-secondary" onClick={addCustomRunner}>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            onClick={addCustomRunner}
+          >
             Add Runner
           </button>
         </div>
       </div>
 
+      <Show when={props.config.default_hints.length > 0}>
+        <div class="standing-hints">
+          <div class="section-label">
+            Standing repo hints (applied automatically from .buenzli.yml)
+          </div>
+          <ul>
+            <For each={props.config.default_hints}>{(h) => <li>{h}</li>}</For>
+          </ul>
+        </div>
+      </Show>
+
       <label class="field">
-        <span>Reviewer Hints (one focus question per line)</span>
+        <span>Extra Per-Run Hints (one focus question per line)</span>
         <textarea
           rows={2}
-          value={hintsText()}
-          onInput={(e) => setHintsText(e.currentTarget.value)}
+          value={extraHintsText()}
+          onInput={(e) => setExtraHintsText(e.currentTarget.value)}
           placeholder="Check error handling around retries…"
         />
       </label>
@@ -235,7 +250,11 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
         <button
           type="submit"
           class="btn btn-primary"
-          disabled={props.starting || selectedFacets().length === 0 || selectedRunners().length === 0}
+          disabled={
+            props.starting ||
+            selectedFacets().length === 0 ||
+            selectedRunners().length === 0
+          }
         >
           {props.starting ? "Starting Review…" : "Run Multi-Facet Review"}
         </button>

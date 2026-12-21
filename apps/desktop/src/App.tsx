@@ -3,36 +3,42 @@ import {
   Show,
   createEffect,
   createMemo,
+  createSelector,
   createSignal,
+  on,
   onCleanup,
   onMount,
 } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import {
-  type ConfigResponse,
-  type Finding,
-  type FindingStatus,
-  type HealthResponse,
-  type ReviewRecord,
-  type ReviewSummary,
-  type StartReviewPayload,
+  copyTextToClipboard,
   fetchConfig,
   fetchHealth,
   fetchReview,
-  fetchSettledIds,
-  formatFindingForAgent,
   getApiBase,
-  isConsensusFinding,
   listReviews,
   sendFindingChat,
-  sourceModelKey,
   startReview,
   subscribeReviewEvents,
-  uniqueModelKeys,
   updateFindingStatus,
 } from "./api";
 import { DiffSnippet } from "./components/DiffSnippet";
 import { FindingChat } from "./components/FindingChat";
 import { ReviewLauncher } from "./components/ReviewLauncher";
+import {
+  formatFindingForAgent,
+  sourceModelKey,
+  uniqueModelKeys,
+} from "./helpers";
+import type {
+  ConfigResponse,
+  Finding,
+  FindingStatus,
+  HealthResponse,
+  ReviewRecord,
+  ReviewSummary,
+  StartReviewPayload,
+} from "./types";
 
 type AgreementFilter = "all" | "consensus" | "unique";
 
@@ -43,8 +49,12 @@ export default function App() {
   const [streamConnected, setStreamConnected] = createSignal(false);
 
   const [reviews, setReviews] = createSignal<ReviewSummary[]>([]);
-  const [activeReview, setActiveReview] = createSignal<ReviewRecord | null>(null);
-  const [selectedFindingId, setSelectedFindingId] = createSignal<string | null>(null);
+  const [reviewStore, setReviewStore] = createStore<{
+    review: ReviewRecord | null;
+  }>({ review: null });
+  const [selectedFindingId, setSelectedFindingId] = createSignal<string | null>(
+    null,
+  );
 
   const [showLauncher, setShowLauncher] = createSignal(false);
   const [startingReview, setStartingReview] = createSignal(false);
@@ -52,7 +62,8 @@ export default function App() {
 
   const [facetFilter, setFacetFilter] = createSignal<string>("all");
   const [modelFilter, setModelFilter] = createSignal<string>("all");
-  const [agreementFilter, setAgreementFilter] = createSignal<AgreementFilter>("all");
+  const [agreementFilter, setAgreementFilter] =
+    createSignal<AgreementFilter>("all");
   const [hideSettled, setHideSettled] = createSignal<boolean>(false);
 
   const [statusBusy, setStatusBusy] = createSignal(false);
@@ -60,7 +71,11 @@ export default function App() {
   const [chatBusy, setChatBusy] = createSignal(false);
   const [chatError, setChatError] = createSignal<string | null>(null);
 
+  let reviewSelectRef: HTMLSelectElement | undefined;
+  let loadSeq = 0;
+  let activeFetchController: AbortController | undefined;
   let noticeTimer: number | undefined;
+
   const flashNotice = (msg: string) => {
     setActionNotice(msg);
     if (noticeTimer !== undefined) {
@@ -70,12 +85,37 @@ export default function App() {
   };
 
   onCleanup(() => {
+    activeFetchController?.abort();
     if (noticeTimer !== undefined) {
       window.clearTimeout(noticeTimer);
     }
   });
 
+  const activeReviewId = createMemo(() => reviewStore.review?.id ?? null);
+
+  const patchReviewSummary = (
+    reviewId: string,
+    patch: Partial<ReviewSummary>,
+  ) => {
+    setReviews((prev) =>
+      prev.map((item) => (item.id === reviewId ? { ...item, ...patch } : item)),
+    );
+  };
+
+  // Sync topbar <select> whenever options list or active review ID changes
+  createEffect(() => {
+    void reviews();
+    const id = activeReviewId() ?? "";
+    if (reviewSelectRef) {
+      reviewSelectRef.value = id;
+    }
+  });
+
   const refreshConnection = async () => {
+    const seq = ++loadSeq;
+    activeFetchController?.abort();
+    const controller = new AbortController();
+    activeFetchController = controller;
     setConnectError(null);
     try {
       const [h, cfg, existing] = await Promise.all([
@@ -83,16 +123,20 @@ export default function App() {
         fetchConfig(),
         listReviews(),
       ]);
+      if (seq !== loadSeq) return;
       setHealth(h);
       setConfig(cfg);
       setReviews(existing);
-      if (!activeReview() && existing.length > 0) {
-        const latest = await fetchReview(existing[0].id);
-        setActiveReview(latest);
-      } else if (!activeReview() && existing.length === 0) {
+      if (!reviewStore.review && existing.length > 0) {
+        const latest = await fetchReview(existing[0].id, controller.signal);
+        if (seq !== loadSeq || reviewStore.review) return;
+        setReviewStore("review", reconcile(latest, { key: "id" }));
+      } else if (!reviewStore.review && existing.length === 0) {
         setShowLauncher(true);
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (seq !== loadSeq) return;
       setHealth(null);
       setConnectError(
         err instanceof Error ? err.message : "Unable to reach buenzli backend",
@@ -105,71 +149,67 @@ export default function App() {
   });
 
   // Subscribe to SSE updates only when switching to a different review ID
-  const activeReviewId = createMemo(() => activeReview()?.id ?? null);
   createEffect(() => {
     const revId = activeReviewId();
+    setStreamConnected(false);
     if (!revId) {
-      setStreamConnected(false);
       return;
     }
     const unsubscribe = subscribeReviewEvents(revId, {
       onConnectionState: (ok) => setStreamConnected(ok),
       onSnapshot: (record) => {
-        setActiveReview(record);
+        if (activeReviewId() !== record.id) return;
+        setReviewStore("review", reconcile(record, { key: "id" }));
       },
       onProgress: (ev) => {
-        setActiveReview((prev) => {
-          if (!prev || prev.id !== ev.review_id) return prev;
-          const nextProgress = [...prev.progress, ev.item].slice(-64);
-          return {
-            ...prev,
-            completed_tasks: ev.completed_tasks,
-            total_tasks: ev.total_tasks,
-            progress: nextProgress,
-          };
-        });
+        if (activeReviewId() !== ev.review_id) return;
+        setReviewStore("review", "completed_tasks", ev.completed_tasks);
+        setReviewStore("review", "total_tasks", ev.total_tasks);
+        setReviewStore("review", "progress", (prev) =>
+          [...(prev ?? []), ev.item].slice(-64),
+        );
       },
       onCompleted: (record) => {
-        setActiveReview(record);
+        if (activeReviewId() !== record.id) return;
+        setReviewStore("review", reconcile(record, { key: "id" }));
         void listReviews()
           .then(setReviews)
           .catch(() => {});
       },
       onFindingStatus: (ev) => {
-        setActiveReview((prev) => {
-          if (!prev || prev.id !== ev.review_id) return prev;
-          return {
-            ...prev,
-            verdict: ev.verdict,
-            findings: prev.findings.map((f) =>
-              f.id === ev.finding.id ? ev.finding : f,
-            ),
-          };
-        });
+        if (activeReviewId() !== ev.review_id) return;
+        setReviewStore("review", "verdict", reconcile(ev.verdict));
+        const idx =
+          reviewStore.review?.findings.findIndex(
+            (f) => f.id === ev.finding.id,
+          ) ?? -1;
+        if (idx >= 0) {
+          setReviewStore("review", "findings", idx, reconcile(ev.finding));
+        }
+        patchReviewSummary(ev.review_id, { verdict: ev.verdict });
       },
       onChat: (ev) => {
-        setActiveReview((prev) => {
-          if (!prev || prev.id !== ev.review_id) return prev;
-          return {
-            ...prev,
-            chats: { ...prev.chats, [ev.finding_id]: ev.messages },
-          };
-        });
+        if (activeReviewId() !== ev.review_id) return;
+        setReviewStore(
+          "review",
+          "chats",
+          ev.finding_id,
+          reconcile(ev.messages),
+        );
       },
       onReviewError: (ev) => {
-        setActiveReview((prev) => {
-          if (!prev || prev.id !== ev.review_id) return prev;
-          return { ...prev, status: "failed", error: ev.error };
-        });
+        if (activeReviewId() !== ev.review_id) return;
+        setReviewStore("review", "status", "failed");
+        setReviewStore("review", "error", ev.error);
+        patchReviewSummary(ev.review_id, { status: "failed" });
       },
     });
     onCleanup(unsubscribe);
   });
 
-  // Facets and models present in active review
   const facetCounts = createMemo(() => {
     const counts = new Map<string, number>();
-    for (const f of activeReview()?.findings ?? []) {
+    for (const f of reviewStore.review?.findings ?? []) {
       counts.set(f.facet, (counts.get(f.facet) ?? 0) + 1);
     }
     return counts;
@@ -177,7 +217,7 @@ export default function App() {
 
   const modelKeysInReview = createMemo(() => {
     const keys = new Set<string>();
-    for (const f of activeReview()?.findings ?? []) {
+    for (const f of reviewStore.review?.findings ?? []) {
       for (const s of f.sources) {
         keys.add(sourceModelKey(s));
       }
@@ -186,7 +226,7 @@ export default function App() {
   });
 
   const filteredFindings = createMemo(() => {
-    const list = activeReview()?.findings ?? [];
+    const list = reviewStore.review?.findings ?? [];
     const facet = facetFilter();
     const model = modelFilter();
     const agreement = agreementFilter();
@@ -194,17 +234,20 @@ export default function App() {
 
     return list.filter((f) => {
       if (facet !== "all" && f.facet !== facet) return false;
-      if (model !== "all" && !uniqueModelKeys(f.sources).includes(model)) {
-        return false;
+      if (model !== "all" || agreement !== "all") {
+        const models = uniqueModelKeys(f.sources);
+        if (model !== "all" && !models.includes(model)) return false;
+        if (agreement === "consensus" && models.length <= 1) return false;
+        if (agreement === "unique" && models.length > 1) return false;
       }
-      if (agreement === "consensus" && !isConsensusFinding(f)) return false;
-      if (agreement === "unique" && isConsensusFinding(f)) return false;
       if (skipSettled && (f.status === "dismissed" || f.status === "fixed")) {
         return false;
       }
       return true;
     });
   });
+
+  const isSelectedFinding = createSelector(selectedFindingId);
 
   // Keep selectedFindingId valid as filters or reviews change
   createEffect(() => {
@@ -216,13 +259,24 @@ export default function App() {
     }
     if (!current || !list.some((f) => f.id === current)) {
       setSelectedFindingId(list[0].id);
-      setChatError(null);
     }
   });
 
-  // Keyboard navigation (j / k) when not typing in an input
+  // Clear chat error whenever switching findings or reviews
+  createEffect(
+    on(
+      () => [activeReviewId(), selectedFindingId()] as const,
+      () => {
+        setChatError(null);
+      },
+      { defer: true },
+    ),
+  );
+
+  // Keyboard navigation (j / k and non-modifier arrows outside inputs/detail pane)
   onMount(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || showLauncher()) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -233,17 +287,27 @@ export default function App() {
       ) {
         return;
       }
+      const isArrow = e.key === "ArrowDown" || e.key === "ArrowUp";
+      if (isArrow && target?.closest(".detail-pane")) {
+        return;
+      }
       const list = filteredFindings();
       if (list.length === 0) return;
       const idx = list.findIndex((f) => f.id === selectedFindingId());
+      let nextId: string | undefined;
       if (e.key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
-        const next = list[Math.min(idx + 1, list.length - 1)];
-        setSelectedFindingId(next.id);
+        nextId = list[Math.min(idx + 1, list.length - 1)].id;
       } else if (e.key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
-        const prev = list[Math.max(idx - 1, 0)];
-        setSelectedFindingId(prev.id);
+        nextId = list[Math.max(idx - 1, 0)].id;
+      }
+      if (nextId && nextId !== selectedFindingId()) {
+        setSelectedFindingId(nextId);
+        const card = document.querySelector<HTMLElement>(
+          `.finding-card[data-finding-id="${CSS.escape(nextId)}"]`,
+        );
+        card?.scrollIntoView({ block: "nearest" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -255,7 +319,7 @@ export default function App() {
   );
 
   const carriedSettledIds = createMemo(() => {
-    const rev = activeReview();
+    const rev = reviewStore.review;
     if (!rev) return [];
     return rev.findings
       .filter((f) => f.status === "dismissed" || f.status === "fixed")
@@ -263,18 +327,24 @@ export default function App() {
   });
 
   const handleStartReview = async (payload: StartReviewPayload) => {
+    if (startingReview()) return;
+    const seq = ++loadSeq;
+    activeFetchController?.abort();
     setStartingReview(true);
     setLauncherError(null);
     try {
       const created = await startReview(payload);
-      setActiveReview(created);
+      if (seq !== loadSeq) return;
+      const updated = await listReviews().catch(() => reviews());
+      if (seq !== loadSeq) return;
+      setReviews(updated);
+      setReviewStore("review", reconcile(created, { key: "id" }));
       setShowLauncher(false);
       setFacetFilter("all");
       setModelFilter("all");
       setAgreementFilter("all");
-      const updated = await listReviews();
-      setReviews(updated);
     } catch (err) {
+      if (seq !== loadSeq) return;
       setLauncherError(
         err instanceof Error ? err.message : "Failed to start review",
       );
@@ -285,14 +355,20 @@ export default function App() {
 
   const handleSelectReview = async (id: string) => {
     if (!id) return;
+    const seq = ++loadSeq;
+    activeFetchController?.abort();
+    const controller = new AbortController();
+    activeFetchController = controller;
     try {
-      const rec = await fetchReview(id);
-      setActiveReview(rec);
+      const rec = await fetchReview(id, controller.signal);
+      if (seq !== loadSeq) return;
+      setReviewStore("review", reconcile(rec, { key: "id" }));
       setFacetFilter("all");
       setModelFilter("all");
       setAgreementFilter("all");
-      setChatError(null);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (seq !== loadSeq) return;
       flashNotice(
         err instanceof Error ? err.message : "Failed to load review",
       );
@@ -300,22 +376,23 @@ export default function App() {
   };
 
   const handleStatusChange = async (status: FindingStatus) => {
-    const rev = activeReview();
+    const revId = activeReviewId();
     const finding = selectedFinding();
-    if (!rev || !finding || statusBusy()) return;
+    if (!revId || !finding || statusBusy()) return;
     setStatusBusy(true);
     try {
-      const res = await updateFindingStatus(rev.id, finding.id, status);
-      setActiveReview((prev) => {
-        if (!prev || prev.id !== rev.id) return prev;
-        return {
-          ...prev,
-          verdict: res.verdict,
-          findings: prev.findings.map((f) =>
-            f.id === res.finding.id ? res.finding : f,
-          ),
-        };
-      });
+      const res = await updateFindingStatus(revId, finding.id, status);
+      if (activeReviewId() === revId) {
+        setReviewStore("review", "verdict", reconcile(res.verdict));
+        const idx =
+          reviewStore.review?.findings.findIndex(
+            (f) => f.id === res.finding.id,
+          ) ?? -1;
+        if (idx >= 0) {
+          setReviewStore("review", "findings", idx, reconcile(res.finding));
+        }
+      }
+      patchReviewSummary(revId, { verdict: res.verdict });
       flashNotice(`Marked finding as ${status}`);
     } catch (err) {
       flashNotice(
@@ -327,55 +404,57 @@ export default function App() {
   };
 
   const handleCopyForAgent = async () => {
-    const rev = activeReview();
+    const rev = reviewStore.review;
     const finding = selectedFinding();
     if (!rev || !finding) return;
     const text = formatFindingForAgent(finding, rev.snippets[finding.id]);
-    try {
-      await navigator.clipboard.writeText(text);
-      flashNotice("Copied finding + diff hunk for agent");
-    } catch {
-      flashNotice("Clipboard permission denied");
-    }
+    const ok = await copyTextToClipboard(text);
+    flashNotice(
+      ok
+        ? "Copied finding + diff hunk for agent"
+        : "Clipboard copy unavailable in this WebView",
+    );
   };
 
   const handleExportSettled = async () => {
-    const rev = activeReview();
+    const rev = reviewStore.review;
     if (!rev) return;
-    try {
-      const data = await fetchSettledIds(rev.id);
-      await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
-      flashNotice(`Copied ${data.settled_ids.length} settled ID(s) as JSON`);
-    } catch (err) {
-      flashNotice(
-        err instanceof Error ? err.message : "Failed to export settled IDs",
-      );
-    }
+    const settledIds = carriedSettledIds();
+    const json = JSON.stringify({ settled_ids: settledIds }, null, 2);
+    const ok = await copyTextToClipboard(json);
+    flashNotice(
+      ok
+        ? `Copied ${settledIds.length} settled ID(s) as JSON`
+        : "Clipboard copy unavailable in this WebView",
+    );
   };
 
   const handleSendChat = async (message: string, runnerOverride?: string) => {
-    const rev = activeReview();
-    const finding = selectedFinding();
-    if (!rev || !finding) return;
+    const revId = activeReviewId();
+    const findingId = selectedFindingId();
+    if (!revId || !findingId || chatBusy()) return;
     setChatBusy(true);
     setChatError(null);
     try {
       const res = await sendFindingChat(
-        rev.id,
-        finding.id,
+        revId,
+        findingId,
         message,
         runnerOverride,
       );
-      setActiveReview((prev) => {
-        if (!prev || prev.id !== rev.id) return prev;
-        return {
-          ...prev,
-          chats: { ...prev.chats, [finding.id]: res.messages },
-        };
-      });
+      if (activeReviewId() === revId) {
+        setReviewStore(
+          "review",
+          "chats",
+          findingId,
+          reconcile(res.messages),
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Chat request failed";
-      setChatError(msg);
+      if (activeReviewId() === revId && selectedFindingId() === findingId) {
+        setChatError(msg);
+      }
       throw err;
     } finally {
       setChatBusy(false);
@@ -383,9 +462,12 @@ export default function App() {
   };
 
   const progressPercent = () => {
-    const rev = activeReview();
+    const rev = reviewStore.review;
     if (!rev || rev.total_tasks <= 0) return 0;
-    return Math.min(100, Math.round((rev.completed_tasks / rev.total_tasks) * 100));
+    return Math.min(
+      100,
+      Math.round((rev.completed_tasks / rev.total_tasks) * 100),
+    );
   };
 
   return (
@@ -414,22 +496,24 @@ export default function App() {
         <div class="topbar-actions">
           <Show when={reviews().length > 0}>
             <select
+              ref={reviewSelectRef}
               aria-label="Select review run"
               class="review-select"
-              value={activeReview()?.id ?? ""}
+              value={activeReviewId() ?? ""}
               onChange={(e) => void handleSelectReview(e.currentTarget.value)}
             >
               <For each={reviews()}>
                 {(r) => (
-                  <option value={r.id}>
-                    {r.id} · {r.base_ref} ({r.finding_count} findings · {r.verdict.status})
+                  <option value={r.id} selected={r.id === activeReviewId()}>
+                    {r.id} · {r.base_ref} ({r.finding_count} findings ·{" "}
+                    {r.verdict.status})
                   </option>
                 )}
               </For>
             </select>
           </Show>
 
-          <Show when={activeReview()}>
+          <Show when={reviewStore.review}>
             <button
               type="button"
               class="btn btn-secondary"
@@ -443,7 +527,7 @@ export default function App() {
             type="button"
             class="btn btn-primary"
             onClick={() => setShowLauncher((v) => !v)}
-            disabled={!health()}
+            disabled={!health() || !config()}
           >
             {showLauncher() ? "Hide Launcher" : "+ New Review"}
           </button>
@@ -463,11 +547,13 @@ export default function App() {
           <section class="offline-card">
             <h2>Gleam Backend Not Reachable</h2>
             <p>
-              Could not connect to <code>{getApiBase()}</code> ({err()}). Start the local loopback backend in your repository:
+              Could not connect to <code>{getApiBase()}</code> ({err()}). Start
+              the local loopback backend in your repository:
             </p>
             <pre class="cmd-block">make serve</pre>
             <p class="muted">
-              Or run <code>cd backend &amp;&amp; gleam run -- serve --repo .. --port 4800</code>.
+              Or run <code>gleam run -- serve --repo .. --port 4800</code>{" "}
+              inside <code>backend/</code>.
             </p>
             <button
               type="button"
@@ -480,9 +566,9 @@ export default function App() {
         )}
       </Show>
 
-      <Show when={showLauncher() && health()}>
+      <Show when={showLauncher() && health() && config()}>
         <ReviewLauncher
-          config={config()}
+          config={config()!}
           starting={startingReview()}
           error={launcherError()}
           carriedSettledIds={carriedSettledIds()}
@@ -491,7 +577,7 @@ export default function App() {
         />
       </Show>
 
-      <Show when={activeReview()}>
+      <Show when={reviewStore.review}>
         {(rev) => (
           <>
             <section class="verdict-strip">
@@ -500,8 +586,9 @@ export default function App() {
                   {rev().verdict.status.toUpperCase()}
                 </span>
                 <span class="verdict-meta">
-                  bar: <strong>{rev().bar}</strong> · base: <code>{rev().base_ref}</code> ·{" "}
-                  {rev().files_changed} file(s) · {rev().findings.length} finding(s)
+                  bar: <strong>{rev().bar}</strong> · base:{" "}
+                  <code>{rev().base_ref}</code> · {rev().files_changed} file(s)
+                  · {rev().findings.length} finding(s)
                 </span>
                 <Show when={rev().runners.length > 1}>
                   <span class="compare-badge">
@@ -512,12 +599,12 @@ export default function App() {
 
               <Show when={rev().status === "running"}>
                 <div class="progress-wrap">
-                  <div class="progress-bar">
-                    <div
-                      class="progress-fill"
-                      style={{ width: `${progressPercent()}%` }}
-                    />
-                  </div>
+                  <progress
+                    class="progress-bar"
+                    value={progressPercent()}
+                    max={100}
+                    aria-label="Review facet progress"
+                  />
                   <span class="progress-label">
                     {rev().completed_tasks}/{rev().total_tasks} facets
                   </span>
@@ -539,7 +626,8 @@ export default function App() {
               <details class="meta-drawer">
                 <summary>
                   Review Context — {rev().hint_answers.length} hint answer(s),{" "}
-                  {rev().takeaways.length} takeaway(s), {rev().failures.length} failure(s)
+                  {rev().takeaways.length} takeaway(s), {rev().failures.length}{" "}
+                  failure(s)
                 </summary>
                 <div class="meta-drawer-grid">
                   <Show when={rev().hint_answers.length > 0}>
@@ -625,7 +713,9 @@ export default function App() {
                     aria-label="Filter by model agreement"
                     value={agreementFilter()}
                     onChange={(e) =>
-                      setAgreementFilter(e.currentTarget.value as AgreementFilter)
+                      setAgreementFilter(
+                        e.currentTarget.value as AgreementFilter,
+                      )
                     }
                   >
                     <option value="all">All agreement</option>
@@ -661,8 +751,8 @@ export default function App() {
                             <For each={rev().progress.slice(-6)}>
                               {(p) => (
                                 <li>
-                                  <code>{p.source.facet}</code> ({sourceModelKey(p.source)}):{" "}
-                                  {p.detail}
+                                  <code>{p.source.facet}</code> (
+                                  {sourceModelKey(p.source)}): {p.detail}
                                 </li>
                               )}
                             </For>
@@ -674,16 +764,13 @@ export default function App() {
                 >
                   <For each={filteredFindings()}>
                     {(finding) => {
-                      const models = uniqueModelKeys(finding.sources);
-                      const consensus = models.length > 1;
+                      const models = () => uniqueModelKeys(finding.sources);
                       return (
                         <button
                           type="button"
-                          class={`finding-card ${selectedFindingId() === finding.id ? "finding-selected" : ""} finding-status-${finding.status}`}
-                          onClick={() => {
-                            setSelectedFindingId(finding.id);
-                            setChatError(null);
-                          }}
+                          data-finding-id={finding.id}
+                          class={`finding-card ${isSelectedFinding(finding.id) ? "finding-selected" : ""} finding-status-${finding.status}`}
+                          onClick={() => setSelectedFindingId(finding.id)}
                         >
                           <div class="finding-card-top">
                             <span class={`sev-pill sev-${finding.severity}`}>
@@ -691,22 +778,25 @@ export default function App() {
                             </span>
                             <span class="facet-tag">{finding.facet}</span>
                             <Show when={finding.status !== "open"}>
-                              <span class={`status-pill status-${finding.status}`}>
+                              <span
+                                class={`status-pill status-${finding.status}`}
+                              >
                                 {finding.status}
                               </span>
                             </Show>
-                            <Show when={consensus}>
+                            <Show when={models().length > 1}>
                               <span class="consensus-pill">
-                                Consensus ×{models.length}
+                                Consensus ×{models().length}
                               </span>
                             </Show>
                           </div>
                           <div class="finding-title">{finding.title}</div>
                           <div class="finding-loc">
-                            {finding.path}:{finding.start_line}–{finding.end_line}
+                            {finding.path}:{finding.start_line}–
+                            {finding.end_line}
                           </div>
                           <div class="provenance-row">
-                            <For each={models}>
+                            <For each={models()}>
                               {(m) => <span class="model-tag">{m}</span>}
                             </For>
                           </div>
@@ -722,7 +812,11 @@ export default function App() {
                   when={selectedFinding()}
                   fallback={
                     <div class="empty-pane">
-                      <p>Select a finding (or press <code>j</code>/<code>k</code>) to inspect its referenced code hunk and chat with an agent.</p>
+                      <p>
+                        Select a finding (or press <code>j</code>/<code>k</code>
+                        ) to inspect its referenced code hunk and chat with an
+                        agent.
+                      </p>
                     </div>
                   }
                 >
@@ -738,7 +832,9 @@ export default function App() {
                               {finding().severity}
                             </span>
                             <span class="facet-tag">{finding().facet}</span>
-                            <span class={`status-pill status-${finding().status}`}>
+                            <span
+                              class={`status-pill status-${finding().status}`}
+                            >
                               {finding().status}
                             </span>
                             <Show when={models().length > 1}>
@@ -751,7 +847,8 @@ export default function App() {
                           <div class="detail-meta">
                             <span>
                               <code>
-                                {finding().path}:{finding().start_line}–{finding().end_line}
+                                {finding().path}:{finding().start_line}–
+                                {finding().end_line}
                               </code>
                             </span>
                             <span>Impact: {finding().impact}</span>
@@ -772,7 +869,9 @@ export default function App() {
                           <button
                             type="button"
                             class="btn btn-secondary"
-                            disabled={statusBusy() || finding().status === "accepted"}
+                            disabled={
+                              statusBusy() || finding().status === "accepted"
+                            }
                             onClick={() => void handleStatusChange("accepted")}
                           >
                             Accept
@@ -780,7 +879,9 @@ export default function App() {
                           <button
                             type="button"
                             class="btn btn-secondary"
-                            disabled={statusBusy() || finding().status === "dismissed"}
+                            disabled={
+                              statusBusy() || finding().status === "dismissed"
+                            }
                             onClick={() => void handleStatusChange("dismissed")}
                           >
                             Dismiss (Settle)
@@ -788,7 +889,9 @@ export default function App() {
                           <button
                             type="button"
                             class="btn btn-secondary"
-                            disabled={statusBusy() || finding().status === "fixed"}
+                            disabled={
+                              statusBusy() || finding().status === "fixed"
+                            }
                             onClick={() => void handleStatusChange("fixed")}
                           >
                             Mark Fixed
@@ -836,7 +939,7 @@ export default function App() {
                         </Show>
 
                         <FindingChat
-                          findingId={finding().id}
+                          findingId={selectedFindingId()!}
                           messages={messages()}
                           runners={config()?.runners ?? []}
                           reviewRunners={rev().runners}

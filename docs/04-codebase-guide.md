@@ -1,6 +1,6 @@
 # buenzli — Living Codebase Guide
 
-> **Last Updated:** Phase 2 Backend Complete (`buenzli serve` Loopback HTTP + SSE API)  
+> **Last Updated:** Phase 2 Desktop Workbench Complete (`buenzli serve` + SolidJS Finding Workbench)  
 > **Purpose:** Single-stop map of how `buenzli` works—updated at the end of every milestone so the owner can inspect any subsystem without gating every PR.
 
 ---
@@ -29,7 +29,7 @@
 
 ---
 
-## 2. End-to-End Data Flow (Phase 2 Backend Active)
+## 2. End-to-End Data Flow (Phase 2 Desktop Active)
 
 ```mermaid
 flowchart LR
@@ -43,7 +43,7 @@ flowchart LR
   Merge --> Out["render.gleam (Markdown + Inline Hunks) / --json"]
   Merge --> State["state.gleam (Bounded OTP Store + Monitored SSE PubSub)"]
   State --> API["server.gleam (Loopback mist HTTP + SSE)"]
-  API -. "Next" .-> GUI["apps/desktop (Tauri v2 + SolidJS)"]
+  API --> GUI["apps/desktop (Tauri v2 + SolidJS)"]
   API -. "Next" .-> TUI["apps/tui (Rust ratatui)"]
 ```
 

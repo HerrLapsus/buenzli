@@ -1,5 +1,5 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
-import type { ChatTurn, RunnerCatalogEntry } from "../api";
+import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
+import type { ChatTurn, RunnerCatalogEntry } from "../types";
 
 interface FindingChatProps {
   findingId: string;
@@ -14,19 +14,37 @@ interface FindingChatProps {
 export function FindingChat(props: FindingChatProps) {
   const [draft, setDraft] = createSignal("");
   const [selectedRunner, setSelectedRunner] = createSignal("");
+  let selectRef: HTMLSelectElement | undefined;
 
-  createEffect(() => {
-    void props.findingId;
-    setDraft("");
-  });
+  const findingId = createMemo(() => props.findingId);
+  createEffect(
+    on(
+      findingId,
+      () => {
+        setDraft("");
+      },
+      { defer: true },
+    ),
+  );
 
-  const runnerOptions = () => {
+  const runnerOptions = createMemo(() => {
     const merged = new Set<string>(props.reviewRunners);
     for (const entry of props.runners) {
       merged.add(entry.spec);
     }
     return Array.from(merged);
-  };
+  });
+
+  createEffect(() => {
+    const options = runnerOptions();
+    const current = selectedRunner();
+    if (current && !options.includes(current)) {
+      setSelectedRunner("");
+    }
+    if (selectRef) {
+      selectRef.value = selectedRunner();
+    }
+  });
 
   const handleSubmit = async (e?: Event) => {
     e?.preventDefault();
@@ -48,13 +66,18 @@ export function FindingChat(props: FindingChatProps) {
         <label class="chat-runner-picker">
           <span>Runner</span>
           <select
+            ref={selectRef}
             value={selectedRunner()}
             onChange={(e) => setSelectedRunner(e.currentTarget.value)}
             disabled={props.busy}
           >
             <option value="">Finding default</option>
             <For each={runnerOptions()}>
-              {(spec) => <option value={spec}>{spec}</option>}
+              {(spec) => (
+                <option value={spec} selected={spec === selectedRunner()}>
+                  {spec}
+                </option>
+              )}
             </For>
           </select>
         </label>
@@ -93,7 +116,7 @@ export function FindingChat(props: FindingChatProps) {
       <form class="chat-form" onSubmit={handleSubmit}>
         <textarea
           rows={2}
-          placeholder="Ask why this matters, verify a false positive, or request a smaller fix… (Ctrl+Enter to send)"
+          placeholder="Ask why this matters, verify a false positive, or request a smaller fix… (Ctrl/Cmd+Enter to send)"
           value={draft()}
           onInput={(e) => setDraft(e.currentTarget.value)}
           onKeyDown={(e) => {

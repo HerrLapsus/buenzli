@@ -1,5 +1,5 @@
 import { For, Show } from "solid-js";
-import type { CodeSnippet } from "../api";
+import type { CodeSnippet } from "../types";
 
 interface DiffSnippetProps {
   snippet: CodeSnippet | undefined;
