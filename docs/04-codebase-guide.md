@@ -1,6 +1,6 @@
 # buenzli — Living Codebase Guide
 
-> **Last Updated:** Phase 2 Backend Complete (`buenzli serve` Loopback HTTP + SSE API)  
+> **Last Updated:** Phase 2 Desktop Workbench Complete (`buenzli serve` + SolidJS Finding Workbench)  
 > **Purpose:** Single-stop map of how `buenzli` works—updated at the end of every milestone so the owner can inspect any subsystem without gating every PR.
 
 ---
@@ -23,13 +23,13 @@
 | `backend/src/buenzli/cli.gleam` | Gleam | `buenzli review` & `buenzli serve` flag parser and execution pipelines (`--dry-run`, `--json`, `--require-ready`, `--settle`, `--hint`, `--port`) | **Phase 2 Done** |
 | `backend/src/buenzli/state.gleam` | Gleam | Bounded OTP review state & monitored SSE pub-sub actor (findings, status updates, per-finding chat history) | **Phase 2 Done** |
 | `backend/src/buenzli/server.gleam` | Gleam | Loopback-only HTTP + SSE API (`mist`, DNS-rebinding & Origin guards, `buenzli serve`) | **Phase 2 Done** |
-| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop UI (filters, inline hunks, model comparison, chat) | Skeleton (Phase 2) |
+| `apps/desktop/src/` | TypeScript / SolidJS | Finding-centric desktop workbench (`api.ts`, `App.tsx`, `ReviewLauncher`, `DiffSnippet`, `FindingChat`: filters, cross-model comparison, inline hunks, chat, SSE) | **Phase 2 Done** |
 | `apps/desktop/src-tauri/` | Rust | Razor-thin Tauri v2 desktop window & backend lifecycle | Skeleton (Phase 2) |
 | `apps/tui/` | Rust (`ratatui`) | Thin keyboard-first TUI client over loopback HTTP/SSE API | Phase 2 |
 
 ---
 
-## 2. End-to-End Data Flow (Phase 2 Backend Active)
+## 2. End-to-End Data Flow (Phase 2 Desktop Active)
 
 ```mermaid
 flowchart LR
@@ -43,7 +43,7 @@ flowchart LR
   Merge --> Out["render.gleam (Markdown + Inline Hunks) / --json"]
   Merge --> State["state.gleam (Bounded OTP Store + Monitored SSE PubSub)"]
   State --> API["server.gleam (Loopback mist HTTP + SSE)"]
-  API -. "Next" .-> GUI["apps/desktop (Tauri v2 + SolidJS)"]
+  API --> GUI["apps/desktop (Tauri v2 + SolidJS)"]
   API -. "Next" .-> TUI["apps/tui (Rust ratatui)"]
 ```
 
