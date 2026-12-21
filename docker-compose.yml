@@ -1,0 +1,26 @@
+services:
+  dev:
+    image: buenzli-dev:latest
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+      args:
+        INSTALL_TAURI_DEPS: "true"
+    container_name: buenzli-dev
+    working_dir: /workspace
+    volumes:
+      - .:/workspace:cached
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - buenzli-target:/workspace/apps/desktop/src-tauri/target
+    ports:
+      - "1420:1420"
+      - "4800:4800"
+    init: true
+    stdin_open: true
+    tty: true
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  buenzli-target:

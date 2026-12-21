@@ -1,0 +1,24 @@
+# Gleam / Erlang
+backend/build/
+erl_crash.dump
+
+# Node / SolidJS / Vite
+node_modules/
+apps/desktop/dist/
+*.tsbuildinfo
+
+# Rust / Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+**/*.rs.bk
+
+# Local data & env
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db

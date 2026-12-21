@@ -1,0 +1,11 @@
+name = "buenzli"
+version = "0.1.0"
+description = "Lean, cross-platform, agentic code review backend"
+licences = ["MIT"]
+repository = { type = "github", user = "HerrLapsus", repo = "buenzli" }
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

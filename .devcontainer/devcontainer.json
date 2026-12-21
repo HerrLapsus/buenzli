@@ -1,0 +1,36 @@
+{
+  "name": "buenzli (Docker Dev Container)",
+  "dockerComposeFile": ["../docker-compose.yml"],
+  "service": "dev",
+  "workspaceFolder": "/workspace",
+  "remoteUser": "dev",
+  "forwardPorts": [1420, 4800],
+  "portsAttributes": {
+    "1420": {
+      "label": "buenzli UI (SolidJS/Vite)"
+    },
+    "4800": {
+      "label": "buenzli backend (Gleam)"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "gleam.gleam",
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "ms-azuretools.vscode-docker"
+      ],
+      "settings": {
+        "[gleam]": {
+          "editor.formatOnSave": true
+        },
+        "[rust]": {
+          "editor.formatOnSave": true
+        },
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  },
+  "postCreateCommand": "cd backend && gleam test"
+}
