@@ -1,0 +1,15 @@
+[package]
+name = "buenzli-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Thin keyboard-first ratatui terminal client for buenzli"
+license = "MIT"
+
+[dependencies]
+crossterm = "0.29"
+percent-encoding = "2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+url = "2"
