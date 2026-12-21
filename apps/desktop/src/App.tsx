@@ -14,11 +14,15 @@ import {
   copyTextToClipboard,
   fetchConfig,
   fetchHealth,
+  fetchManagedBackendStatus,
   fetchPostMergeCheck,
   fetchReview,
   getApiBase,
+  isTauriRuntime,
   listReviews,
   sendFindingChat,
+  setApiBase,
+  startManagedBackend,
   startReview,
   subscribeReviewEvents,
   updateFindingStatus,
@@ -44,10 +48,22 @@ import type {
 
 type AgreementFilter = "all" | "consensus" | "unique";
 
+function toErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  return fallback;
+}
+
 export default function App() {
+  const [apiBaseUrl, setApiBaseUrl] = createSignal(getApiBase());
   const [health, setHealth] = createSignal<HealthResponse | null>(null);
   const [config, setConfig] = createSignal<ConfigResponse | null>(null);
   const [connectError, setConnectError] = createSignal<string | null>(null);
+  const [startingBackend, setStartingBackend] = createSignal(false);
   const [streamConnected, setStreamConnected] = createSignal(false);
 
   const [reviews, setReviews] = createSignal<ReviewSummary[]>([]);
@@ -120,12 +136,27 @@ export default function App() {
     }
   });
 
+  const syncTauriBackendUrl = async () => {
+    if (!isTauriRuntime()) return null;
+    try {
+      const status = await fetchManagedBackendStatus();
+      if (status.api_url) {
+        setApiBaseUrl(setApiBase(status.api_url));
+      }
+      return status;
+    } catch {
+      return null;
+    }
+  };
+
   const refreshConnection = async () => {
     const seq = ++loadSeq;
     activeFetchController?.abort();
     const controller = new AbortController();
     activeFetchController = controller;
     setConnectError(null);
+    await syncTauriBackendUrl();
+    if (seq !== loadSeq) return;
     try {
       const [h, cfg, existing] = await Promise.all([
         fetchHealth(),
@@ -148,13 +179,36 @@ export default function App() {
       if (seq !== loadSeq) return;
       setHealth(null);
       setConnectError(
-        err instanceof Error ? err.message : "Unable to reach buenzli backend",
+        toErrorMessage(err, "Unable to reach buenzli backend"),
       );
     }
   };
 
+  const handleStartLocalBackend = async () => {
+    if (startingBackend()) return;
+    setStartingBackend(true);
+    try {
+      const status = await startManagedBackend();
+      if (status.api_url) {
+        setApiBaseUrl(setApiBase(status.api_url));
+      }
+      await refreshConnection();
+    } catch (err) {
+      setConnectError(toErrorMessage(err, "Failed to start local backend"));
+    } finally {
+      setStartingBackend(false);
+    }
+  };
+
   onMount(() => {
-    void refreshConnection();
+    void (async () => {
+      const status = await syncTauriBackendUrl();
+      if (status && !status.reachable && (status.starting || status.auto_start)) {
+        await handleStartLocalBackend();
+      } else {
+        await refreshConnection();
+      }
+    })();
   });
 
   // Subscribe to SSE updates only when switching to a different review ID
@@ -579,28 +633,54 @@ export default function App() {
         )}
       </Show>
 
-      <Show when={connectError()}>
-        {(err) => (
-          <section class="offline-card">
-            <h2>Gleam Backend Not Reachable</h2>
+      <Show when={!health() && (connectError() || startingBackend())}>
+        <section class="offline-card">
+          <h2>
+            {startingBackend()
+              ? "Starting Local Gleam Backend…"
+              : "Gleam Backend Not Reachable"}
+          </h2>
+          <Show
+            when={!startingBackend()}
+            fallback={
+              <p>
+                Launching local loopback backend on <code>{apiBaseUrl()}</code>…
+              </p>
+            }
+          >
             <p>
-              Could not connect to <code>{getApiBase()}</code> ({err()}). Start
-              the local loopback backend in your repository:
+              Could not connect to <code>{apiBaseUrl()}</code> ({connectError()}
+              ). Start the local loopback backend in your repository:
             </p>
             <pre class="cmd-block">make serve</pre>
             <p class="muted">
               Or run <code>gleam run -- serve --repo .. --port 4800</code>{" "}
               inside <code>backend/</code>.
             </p>
+          </Show>
+          <div class="topbar-actions">
+            <Show when={isTauriRuntime()}>
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={startingBackend()}
+                onClick={() => void handleStartLocalBackend()}
+              >
+                {startingBackend()
+                  ? "Starting Backend…"
+                  : "Start Local Backend"}
+              </button>
+            </Show>
             <button
               type="button"
-              class="btn btn-primary"
+              class={isTauriRuntime() ? "btn btn-secondary" : "btn btn-primary"}
+              disabled={startingBackend()}
               onClick={() => void refreshConnection()}
             >
               Retry Connection
             </button>
-          </section>
-        )}
+          </div>
+        </section>
       </Show>
 
       <Show when={showPostMerge() && health()}>

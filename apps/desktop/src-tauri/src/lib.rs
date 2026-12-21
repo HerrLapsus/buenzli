@@ -1,22 +1,900 @@
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::Manager;
+
+pub const DEFAULT_BACKEND_PORT: u16 = 4800;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const SHIPMENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const DEV_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_ANCESTOR_SEARCH_DEPTH: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendLaunchSpec {
+    /// Portable `gleam export erlang-shipment` directory invoked directly via `erl` (zero shell).
+    ErlangShipment {
+        shipment_dir: PathBuf,
+        repo_dir: PathBuf,
+        port: u16,
+    },
+    /// Development checkout fallback invoked directly via `gleam run -- serve ...`.
+    GleamDev {
+        backend_dir: PathBuf,
+        repo_dir: PathBuf,
+        port: u16,
+    },
+}
+
+impl BackendLaunchSpec {
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            Self::ErlangShipment { .. } => "erlang_shipment",
+            Self::GleamDev { .. } => "gleam_dev",
+        }
+    }
+
+    pub fn repo_dir(&self) -> &Path {
+        match self {
+            Self::ErlangShipment { repo_dir, .. } | Self::GleamDev { repo_dir, .. } => repo_dir,
+        }
+    }
+
+    pub fn startup_timeout(&self) -> Duration {
+        match self {
+            Self::ErlangShipment { .. } => SHIPMENT_STARTUP_TIMEOUT,
+            Self::GleamDev { .. } => DEV_STARTUP_TIMEOUT,
+        }
+    }
+
+    /// Builds a direct argv-only `Command` with zero shell invocation and null stdio.
+    pub fn build_command(&self) -> Result<Command, String> {
+        let mut cmd = match self {
+            Self::ErlangShipment {
+                shipment_dir,
+                repo_dir,
+                port,
+            } => {
+                let ebin_dirs = collect_shipment_ebin_dirs(shipment_dir)?;
+                let mut c = Command::new("erl");
+                c.arg("-pa");
+                for dir in ebin_dirs {
+                    c.arg(dir);
+                }
+                c.arg("-eval")
+                    .arg("buenzli@@main:run(buenzli)")
+                    .arg("-noshell")
+                    .arg("-extra")
+                    .arg("serve")
+                    .arg("--repo")
+                    .arg(repo_dir)
+                    .arg("--port")
+                    .arg(port.to_string());
+                c
+            }
+            Self::GleamDev {
+                backend_dir,
+                repo_dir,
+                port,
+            } => {
+                let mut c = Command::new("gleam");
+                c.current_dir(backend_dir)
+                    .arg("run")
+                    .arg("--")
+                    .arg("serve")
+                    .arg("--repo")
+                    .arg(repo_dir)
+                    .arg("--port")
+                    .arg(port.to_string());
+                c
+            }
+        };
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Place backend in its own process group so shutdown terminates grandchild BEAM/CLI processes too.
+            cmd.process_group(0);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        Ok(cmd)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackendStatus {
+    pub api_url: String,
+    pub port: u16,
+    pub reachable: bool,
+    pub managed_running: bool,
+    pub starting: bool,
+    pub auto_start: bool,
+    pub launch_mode: Option<String>,
+    pub repo_dir: Option<String>,
+    pub last_error: Option<String>,
+}
+
+struct BackendState {
+    child: Option<Child>,
+    starting: bool,
+    stop_epoch: u64,
+    launch_mode: Option<String>,
+    repo_dir: Option<PathBuf>,
+    last_error: Option<String>,
+}
+
+struct BackendInner {
+    port: u16,
+    auto_start: bool,
+    repo_override: Option<PathBuf>,
+    state: Mutex<BackendState>,
+}
+
+#[derive(Clone)]
+pub struct BackendManager {
+    inner: Arc<BackendInner>,
+}
+
+struct StartingResetGuard<'a> {
+    state: &'a Mutex<BackendState>,
+    active: bool,
+}
+
+impl StartingResetGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StartingResetGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.starting = false;
+        }
+    }
+}
+
+impl BackendManager {
+    pub fn from_env() -> Self {
+        let port = parse_port(std::env::var("BUENZLI_BACKEND_PORT").ok().as_deref());
+        let auto_start = parse_bool_flag(std::env::var("BUENZLI_AUTO_START").ok().as_deref(), true);
+        let repo_override = std::env::var("BUENZLI_REPO_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::new_with_options(port, auto_start, repo_override)
+    }
+
+    pub fn new(port: u16, repo_override: Option<PathBuf>) -> Self {
+        Self::new_with_options(port, true, repo_override)
+    }
+
+    pub fn new_with_options(port: u16, auto_start: bool, repo_override: Option<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(BackendInner {
+                port,
+                auto_start,
+                repo_override,
+                state: Mutex::new(BackendState {
+                    child: None,
+                    starting: false,
+                    stop_epoch: 0,
+                    launch_mode: None,
+                    repo_dir: None,
+                    last_error: None,
+                }),
+            }),
+        }
+    }
+
+    pub fn auto_start_enabled(&self) -> bool {
+        self.inner.auto_start
+    }
+
+    pub fn status(&self) -> BackendStatus {
+        let reachable = is_loopback_port_open(self.inner.port, PROBE_TIMEOUT);
+        self.status_with_reachable(reachable)
+    }
+
+    fn status_with_reachable(&self, reachable: bool) -> BackendStatus {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let managed_running = poll_managed_child(&mut guard);
+        BackendStatus {
+            api_url: api_url_for_port(self.inner.port),
+            port: self.inner.port,
+            reachable,
+            managed_running,
+            starting: guard.starting,
+            auto_start: self.inner.auto_start,
+            launch_mode: guard.launch_mode.clone(),
+            repo_dir: guard
+                .repo_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            last_error: guard.last_error.clone(),
+        }
+    }
+
+    /// Ensures a local loopback Gleam backend is reachable, spawning a managed child only when
+    /// no server is already listening on `127.0.0.1:<port>`.
+    pub fn ensure_started(&self) -> Result<BackendStatus, String> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let cwd = std::env::current_dir().ok();
+        self.ensure_started_with_paths(exe_dir.as_deref(), cwd.as_deref())
+    }
+
+    fn ensure_started_with_paths(
+        &self,
+        exe_dir: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> Result<BackendStatus, String> {
+        if is_loopback_port_open(self.inner.port, PROBE_TIMEOUT) {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = None;
+            drop(guard);
+            return Ok(self.status_with_reachable(true));
+        }
+
+        let (already_in_progress, epoch) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let running = poll_managed_child(&mut guard);
+            let epoch = guard.stop_epoch;
+            if running || guard.starting {
+                (true, epoch)
+            } else {
+                guard.starting = true;
+                guard.last_error = None;
+                (false, epoch)
+            }
+        };
+
+        if already_in_progress {
+            self.wait_until_ready(DEV_STARTUP_TIMEOUT, epoch)?;
+            return Ok(self.status_with_reachable(true));
+        }
+
+        let mut reset_guard = StartingResetGuard {
+            state: &self.inner.state,
+            active: true,
+        };
+
+        let spec = discover_launch_spec(
+            exe_dir,
+            cwd,
+            self.inner.repo_override.as_deref(),
+            self.inner.port,
+        )
+        .ok_or_else(|| {
+            let msg = "No local backend-shipment or buenzli backend/gleam.toml found. Start the server manually with `make serve`.".to_string();
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(msg.clone());
+            msg
+        })?;
+
+        if !spec.repo_dir().is_dir() {
+            let msg = format!(
+                "Repository path does not exist or is not a directory: {}",
+                spec.repo_dir().display()
+            );
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        let mut cmd = spec.build_command().inspect_err(|err| {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(err.clone());
+        })?;
+
+        {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stop_epoch != epoch {
+                return Err("Backend startup cancelled during shutdown.".to_string());
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            let msg = format!(
+                "Failed to spawn local Gleam backend ({}): {err}",
+                spec.mode_label()
+            );
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(msg.clone());
+            msg
+        })?;
+
+        {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stop_epoch != epoch {
+                drop(guard);
+                terminate_child_tree(&mut child);
+                return Err("Backend startup cancelled during shutdown.".to_string());
+            }
+            guard.child = Some(child);
+            guard.starting = false;
+            reset_guard.disarm();
+            guard.launch_mode = Some(spec.mode_label().to_string());
+            guard.repo_dir = Some(spec.repo_dir().to_path_buf());
+            guard.last_error = None;
+        }
+
+        if let Err(err) = self.wait_until_ready(spec.startup_timeout(), epoch) {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(err.clone());
+            return Err(err);
+        }
+
+        Ok(self.status_with_reachable(true))
+    }
+
+    /// Stops ONLY the child process tree spawned by this desktop shell without performing
+    /// any blocking TCP probe (safe for `RunEvent::Exit` and `Drop`).
+    pub fn stop_managed_child(&self) {
+        let mut child_to_stop = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop_epoch = guard.stop_epoch.saturating_add(1);
+            guard.child.take()
+        };
+        if let Some(ref mut child) = child_to_stop {
+            terminate_child_tree(child);
+        }
+    }
+
+    fn wait_until_ready(&self, timeout: Duration, epoch: u64) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if is_loopback_port_open(self.inner.port, PROBE_TIMEOUT) {
+                return Ok(());
+            }
+            {
+                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.stop_epoch != epoch {
+                    return Err("Backend startup cancelled during shutdown.".to_string());
+                }
+                if !poll_managed_child(&mut guard) && !guard.starting {
+                    return Err(guard.last_error.clone().unwrap_or_else(|| {
+                        "Local backend exited before listening on 127.0.0.1. Ensure Erlang/Gleam is installed or run `make serve`."
+                            .to_string()
+                    }));
+                }
+            }
+            std::thread::sleep(STARTUP_POLL_INTERVAL);
+        }
+        Err(format!(
+            "Timed out waiting for local backend on 127.0.0.1:{}",
+            self.inner.port
+        ))
+    }
+}
+
+impl Drop for BackendInner {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop_epoch = guard.stop_epoch.saturating_add(1);
+        if let Some(ref mut child) = guard.child.take() {
+            terminate_child_tree(child);
+        }
+    }
+}
+
+fn terminate_child_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-TERM", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn poll_managed_child(state: &mut BackendState) -> bool {
+    let Some(child) = state.child.as_mut() else {
+        return false;
+    };
+    match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(_)) | Err(_) => {
+            state.child = None;
+            false
+        }
+    }
+}
+
+pub fn parse_port(raw: Option<&str>) -> u16 {
+    raw.and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p >= 1)
+        .unwrap_or(DEFAULT_BACKEND_PORT)
+}
+
+pub fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
+    let Some(val) = raw else {
+        return default;
+    };
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+pub fn api_url_for_port(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+pub fn is_loopback_port_open(port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, timeout).is_ok()
+}
+
+pub fn collect_shipment_ebin_dirs(shipment_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(shipment_dir).map_err(|err| {
+        format!(
+            "Failed to read backend shipment directory {}: {err}",
+            shipment_dir.display()
+        )
+    })?;
+    let mut ebins = Vec::new();
+    for entry in entries.flatten() {
+        let ebin = entry.path().join("ebin");
+        if ebin.is_dir() {
+            ebins.push(ebin);
+        }
+    }
+    ebins.sort();
+    if ebins.is_empty() {
+        return Err(format!(
+            "No Erlang ebin directories found under {}",
+            shipment_dir.display()
+        ));
+    }
+    Ok(ebins)
+}
+
+fn is_buenzli_gleam_toml(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "name = \"buenzli\"" || trimmed == "name=\"buenzli\""
+    })
+}
+
+/// Discovers a bundled `backend-shipment` next to `exe_dir` or (for development builds)
+/// `buenzli`'s own `backend/gleam.toml` in an ancestor of `exe_dir`.
+///
+/// SECURITY: Never searches `cwd` for executable code; `cwd` is used strictly as the
+/// fallback target repository (`--repo`) path.
+pub fn discover_launch_spec(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    repo_override: Option<&Path>,
+    port: u16,
+) -> Option<BackendLaunchSpec> {
+    let dir = exe_dir?;
+
+    let shipment_candidates = [
+        dir.join("backend-shipment"),
+        dir.join("resources").join("backend-shipment"),
+        dir.join("..").join("Resources").join("backend-shipment"),
+    ];
+    for shipment in shipment_candidates {
+        if shipment.join("buenzli").join("ebin").is_dir() {
+            let repo_dir = repo_override
+                .map(Path::to_path_buf)
+                .or_else(|| cwd.map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            return Some(BackendLaunchSpec::ErlangShipment {
+                shipment_dir: shipment,
+                repo_dir,
+                port,
+            });
+        }
+    }
+
+    // Walk ancestors of the trusted executable location only (never untrusted `cwd`).
+    let mut cursor = Some(dir);
+    for _ in 0..=MAX_ANCESTOR_SEARCH_DEPTH {
+        let Some(ancestor) = cursor else { break };
+        let backend_dir = ancestor.join("backend");
+        let gleam_toml = backend_dir.join("gleam.toml");
+        if gleam_toml.is_file() && is_buenzli_gleam_toml(&gleam_toml) {
+            let repo_dir = repo_override
+                .map(Path::to_path_buf)
+                .or_else(|| cwd.map(Path::to_path_buf))
+                .unwrap_or_else(|| ancestor.to_path_buf());
+            return Some(BackendLaunchSpec::GleamDev {
+                backend_dir,
+                repo_dir,
+                port,
+            });
+        }
+        cursor = ancestor.parent();
+    }
+
+    None
+}
+
 #[tauri::command]
 fn app_info() -> &'static str {
     "buenzli"
 }
 
+#[tauri::command]
+async fn backend_status(state: tauri::State<'_, BackendManager>) -> Result<BackendStatus, String> {
+    let mgr = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.status())
+        .await
+        .map_err(|err| format!("Failed to check backend status: {err}"))
+}
+
+#[tauri::command]
+async fn ensure_backend(state: tauri::State<'_, BackendManager>) -> Result<BackendStatus, String> {
+    let mgr = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.ensure_started())
+        .await
+        .map_err(|err| format!("Backend launcher task failed: {err}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_info])
-        .run(tauri::generate_context!())
-        .expect("error while running buenzli desktop application");
+    let manager = BackendManager::from_env();
+    let auto_start = manager.auto_start_enabled();
+    let startup_manager = manager.clone();
+
+    let app_res = tauri::Builder::default()
+        .manage(manager)
+        .setup(move |_app| {
+            if auto_start {
+                std::thread::spawn(move || {
+                    let _ = startup_manager.ensure_started();
+                });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            backend_status,
+            ensure_backend
+        ])
+        .build(tauri::generate_context!());
+
+    let app = match app_res {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("buenzli-desktop: failed to initialize Tauri application: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            app_handle.state::<BackendManager>().stop_managed_child();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("buenzli-tauri-test-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn app_info_returns_buenzli() {
         assert_eq!(app_info(), "buenzli");
+    }
+
+    #[test]
+    fn parses_ports_and_bool_flags_safely() {
+        assert_eq!(parse_port(None), DEFAULT_BACKEND_PORT);
+        assert_eq!(parse_port(Some("")), DEFAULT_BACKEND_PORT);
+        assert_eq!(parse_port(Some("0")), DEFAULT_BACKEND_PORT);
+        assert_eq!(parse_port(Some("99999")), DEFAULT_BACKEND_PORT);
+        assert_eq!(parse_port(Some("4950")), 4950);
+        assert_eq!(api_url_for_port(4950), "http://127.0.0.1:4950");
+
+        assert!(parse_bool_flag(None, true));
+        assert!(!parse_bool_flag(Some("false"), true));
+        assert!(!parse_bool_flag(Some("0"), true));
+        assert!(parse_bool_flag(Some("1"), false));
+        assert!(parse_bool_flag(Some("YES"), false));
+        assert!(parse_bool_flag(Some("invalid"), true));
+    }
+
+    #[test]
+    fn discovers_bundled_shipments_and_trusted_dev_exe_ancestors() {
+        let base = unique_temp_dir("discover");
+
+        // 1. Bundled erlang-shipment next to exe (and resources/ & ../Resources/)
+        let exe_dir = base.join("bin");
+        let ship_ebin = exe_dir
+            .join("backend-shipment")
+            .join("buenzli")
+            .join("ebin");
+        std::fs::create_dir_all(&ship_ebin).unwrap();
+        let repo = base.join("my-repo");
+        let override_repo = base.join("override-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&override_repo).unwrap();
+
+        let spec =
+            discover_launch_spec(Some(&exe_dir), Some(&repo), Some(&override_repo), 4800).unwrap();
+        assert_eq!(
+            spec,
+            BackendLaunchSpec::ErlangShipment {
+                shipment_dir: exe_dir.join("backend-shipment"),
+                repo_dir: override_repo.clone(),
+                port: 4800,
+            }
+        );
+        let cmd = spec.build_command().unwrap();
+        assert_eq!(cmd.get_program(), "erl");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"-pa".to_string()));
+        assert!(args.contains(&"-noshell".to_string()));
+        assert!(args.contains(&"serve".to_string()));
+        assert!(args.contains(&"4800".to_string()));
+
+        // 2. macOS ../Resources/backend-shipment candidate
+        let mac_exe = base.join("App.app").join("Contents").join("MacOS");
+        let mac_ship = base
+            .join("App.app")
+            .join("Contents")
+            .join("Resources")
+            .join("backend-shipment");
+        std::fs::create_dir_all(&mac_exe).unwrap();
+        std::fs::create_dir_all(mac_ship.join("buenzli").join("ebin")).unwrap();
+        assert!(matches!(
+            discover_launch_spec(Some(&mac_exe), Some(&repo), None, 4800),
+            Some(BackendLaunchSpec::ErlangShipment { .. })
+        ));
+
+        // 3. Trusted exe_dir nested inside buenzli checkout (5 levels deep like target/debug)
+        let ws = base.join("workspace");
+        let dev_exe = ws
+            .join("apps")
+            .join("desktop")
+            .join("src-tauri")
+            .join("target")
+            .join("debug");
+        std::fs::create_dir_all(ws.join("backend")).unwrap();
+        std::fs::create_dir_all(&dev_exe).unwrap();
+        std::fs::write(
+            ws.join("backend").join("gleam.toml"),
+            "name = \"buenzli\"\n",
+        )
+        .unwrap();
+
+        let dev_spec = discover_launch_spec(Some(&dev_exe), Some(&repo), None, 4801).unwrap();
+        assert_eq!(
+            dev_spec,
+            BackendLaunchSpec::GleamDev {
+                backend_dir: ws.join("backend"),
+                repo_dir: repo.clone(),
+                port: 4801,
+            }
+        );
+        let dev_cmd = dev_spec.build_command().unwrap();
+        assert_eq!(dev_cmd.get_program(), "gleam");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn never_discovers_executable_backend_from_untrusted_cwd_or_foreign_gleam_toml() {
+        let base = unique_temp_dir("untrusted-cwd");
+        let isolated_exe = base.join("installed-bin");
+        std::fs::create_dir_all(&isolated_exe).unwrap();
+
+        // Untrusted repo in cwd with both backend/gleam.toml and backend/build/erlang-shipment
+        let hostile_cwd = base.join("untrusted-repo");
+        std::fs::create_dir_all(
+            hostile_cwd
+                .join("backend")
+                .join("build")
+                .join("erlang-shipment")
+                .join("buenzli")
+                .join("ebin"),
+        )
+        .unwrap();
+        std::fs::write(
+            hostile_cwd.join("backend").join("gleam.toml"),
+            "name = \"buenzli\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            discover_launch_spec(Some(&isolated_exe), Some(&hostile_cwd), None, 4800),
+            None
+        );
+
+        // Foreign gleam.toml under exe ancestor is also rejected
+        let foreign_root = base.join("other-project");
+        let foreign_exe = foreign_root.join("bin");
+        std::fs::create_dir_all(foreign_root.join("backend")).unwrap();
+        std::fs::create_dir_all(&foreign_exe).unwrap();
+        std::fs::write(
+            foreign_root.join("backend").join("gleam.toml"),
+            "name = \"not_buenzli\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            discover_launch_spec(Some(&foreign_exe), Some(&hostile_cwd), None, 4800),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_shipment_ebin_dirs_rejects_missing_or_empty_dirs() {
+        let base = unique_temp_dir("ebin-errors");
+        assert!(collect_shipment_ebin_dirs(&base.join("does-not-exist")).is_err());
+        assert!(collect_shipment_ebin_dirs(&base).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensures_external_listener_untouched_and_records_errors_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_loopback_port_open(port, Duration::from_millis(200)));
+
+        let mgr = BackendManager::new(port, None);
+        let status = mgr.ensure_started().unwrap();
+        assert!(status.reachable);
+        assert!(!status.managed_running);
+        assert_eq!(status.port, port);
+
+        // stop_managed_child never touches an externally-started listener
+        mgr.stop_managed_child();
+        assert!(is_loopback_port_open(port, Duration::from_millis(200)));
+        drop(listener);
+
+        // Error paths: missing launch spec & missing repo dir record last_error cleanly
+        let unused_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let empty = unique_temp_dir("no-backend");
+        let mgr_err = BackendManager::new(unused_port, Some(empty.join("nonexistent")));
+        assert!(mgr_err
+            .ensure_started_with_paths(Some(&empty), Some(&empty))
+            .is_err());
+        assert!(mgr_err.status().last_error.is_some());
+
+        // Invalid repo_dir with valid shipment records clear error
+        let ship_ebin = empty.join("backend-shipment").join("buenzli").join("ebin");
+        std::fs::create_dir_all(&ship_ebin).unwrap();
+        let err = mgr_err
+            .ensure_started_with_paths(Some(&empty), Some(&empty))
+            .unwrap_err();
+        assert!(err.contains("does not exist"));
+
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn concurrent_waiter_waits_for_starting_flag_and_propagates_error() {
+        let unused_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let mgr = BackendManager::new(unused_port, None);
+        {
+            let mut guard = mgr.inner.state.lock().unwrap();
+            guard.starting = true;
+        }
+        let mgr_bg = mgr.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let mut guard = mgr_bg.inner.state.lock().unwrap();
+            guard.last_error = Some("simulated spawn failure".to_string());
+            guard.starting = false;
+        });
+
+        let err = mgr.ensure_started_with_paths(None, None).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, "simulated spawn failure");
+    }
+
+    #[test]
+    fn wait_until_ready_fails_fast_when_spawned_child_exits_early() {
+        let unused_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let mgr = BackendManager::new(unused_port, None);
+
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let child = Command::new("false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let epoch = {
+            let mut guard = mgr.inner.state.lock().unwrap();
+            guard.child = Some(child);
+            guard.starting = false;
+            guard.stop_epoch
+        };
+
+        let started = Instant::now();
+        let err = mgr
+            .wait_until_ready(Duration::from_secs(5), epoch)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected fast exit detection, took {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("exited before listening"));
     }
 }

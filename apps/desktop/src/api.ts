@@ -15,12 +15,12 @@ import type {
   StatusUpdateResponse,
 } from "./types";
 
-const API_BASE = resolveApiBase(
+let apiBase = resolveApiBase(
   import.meta.env.VITE_BUENZLI_API_URL as string | undefined,
 );
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`, {
+  const resp = await fetch(`${apiBase}${path}`, {
     ...init,
     headers: {
       ...(init?.body ? { "content-type": "application/json" } : {}),
@@ -53,7 +53,38 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function getApiBase(): string {
-  return API_BASE;
+  return apiBase;
+}
+
+export function setApiBase(raw: string): string {
+  apiBase = resolveApiBase(raw);
+  return apiBase;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export interface ManagedBackendStatus {
+  api_url: string;
+  port: number;
+  reachable: boolean;
+  managed_running: boolean;
+  starting: boolean;
+  auto_start: boolean;
+  launch_mode: string | null;
+  repo_dir: string | null;
+  last_error: string | null;
+}
+
+export async function fetchManagedBackendStatus(): Promise<ManagedBackendStatus> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ManagedBackendStatus>("backend_status");
+}
+
+export async function startManagedBackend(): Promise<ManagedBackendStatus> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ManagedBackendStatus>("ensure_backend");
 }
 
 export function fetchHealth(): Promise<HealthResponse> {
@@ -146,7 +177,7 @@ export function subscribeReviewEvents(
   handlers: ReviewStreamHandlers,
 ): () => void {
   const es = new EventSource(
-    `${API_BASE}/api/reviews/${encodeURIComponent(reviewId)}/events`,
+    `${apiBase}/api/reviews/${encodeURIComponent(reviewId)}/events`,
   );
 
   const safeParse = <T,>(raw: string, cb: (value: T) => void) => {

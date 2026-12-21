@@ -1,0 +1,204 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  backend-shipment:
+    name: Gleam Backend Shipment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          gleam-version: "1.19.2"
+          rebar3-version: "3.24"
+
+      - name: Export portable Erlang shipment
+        working-directory: backend
+        run: |
+          gleam test
+          gleam export erlang-shipment
+
+      - name: Archive backend shipment
+        run: |
+          mkdir -p dist
+          tar -czf dist/buenzli-backend-erlang-shipment.tar.gz -C backend/build erlang-shipment
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-shipment
+          path: dist/buenzli-backend-erlang-shipment.tar.gz
+
+  tui:
+    name: TUI Binary (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-latest
+            label: macos-aarch64
+          - os: windows-latest
+            label: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/tui
+
+      - name: Build release TUI binary
+        working-directory: apps/tui
+        run: cargo build --release --locked
+
+      - name: Package TUI binary (Unix)
+        if: runner.os != 'Windows'
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/buenzli-tui-${LABEL}.tar.gz" -C apps/tui/target/release buenzli-tui
+
+      - name: Package TUI binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "apps/tui/target/release/buenzli-tui.exe" -DestinationPath "dist/buenzli-tui-$env:LABEL.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tui-${{ matrix.label }}
+          path: dist/buenzli-tui-*
+
+  desktop:
+    name: Desktop + Backend Bundle (${{ matrix.label }})
+    needs: backend-shipment
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-latest
+            label: macos-aarch64
+          - os: windows-latest
+            label: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install & test SolidJS frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Build Tauri desktop release executable
+        working-directory: apps/desktop
+        run: npx tauri build --no-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-shipment
+          path: shipment-archive
+
+      - name: Package Desktop + Backend Shipment (Unix)
+        if: runner.os != 'Windows'
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          mkdir -p stage dist
+          cp apps/desktop/src-tauri/target/release/buenzli-desktop stage/buenzli-desktop
+          tar -xzf shipment-archive/buenzli-backend-erlang-shipment.tar.gz -C stage
+          mv stage/erlang-shipment stage/backend-shipment
+          tar -czf "dist/buenzli-desktop-${LABEL}.tar.gz" -C stage .
+
+      - name: Package Desktop + Backend Shipment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item "apps/desktop/src-tauri/target/release/buenzli-desktop.exe" "stage/buenzli-desktop.exe"
+          tar -xzf "shipment-archive/buenzli-backend-erlang-shipment.tar.gz" -C stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item "stage/erlang-shipment" "stage/backend-shipment"
+          Compress-Archive -Path "stage/*" -DestinationPath "dist/buenzli-desktop-$env:LABEL.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist/buenzli-desktop-*
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [backend-shipment, tui, desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate consolidated SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: sha256sum buenzli-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" release-artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "buenzli $TAG_NAME" \
+            --generate-notes
