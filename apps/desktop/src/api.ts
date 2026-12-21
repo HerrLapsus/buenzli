@@ -70,9 +70,16 @@ export interface ManagedBackendStatus {
   port: number;
   reachable: boolean;
   managed_running: boolean;
+  starting: boolean;
+  auto_start: boolean;
   launch_mode: string | null;
   repo_dir: string | null;
   last_error: string | null;
+}
+
+export async function fetchManagedBackendStatus(): Promise<ManagedBackendStatus> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ManagedBackendStatus>("backend_status");
 }
 
 export async function startManagedBackend(): Promise<ManagedBackendStatus> {

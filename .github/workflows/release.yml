@@ -36,14 +36,11 @@ jobs:
         run: |
           mkdir -p dist
           tar -czf dist/buenzli-backend-erlang-shipment.tar.gz -C backend/build erlang-shipment
-          sha256sum dist/buenzli-backend-erlang-shipment.tar.gz > dist/buenzli-backend-erlang-shipment.tar.gz.sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: backend-shipment
-          path: |
-            dist/buenzli-backend-erlang-shipment.tar.gz
-            dist/buenzli-backend-erlang-shipment.tar.gz.sha256
+          path: dist/buenzli-backend-erlang-shipment.tar.gz
 
   tui:
     name: TUI Binary (${{ matrix.label }})
@@ -53,13 +50,10 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux-x86_64
-            ext: ""
           - os: macos-latest
             label: macos-aarch64
-            ext: ""
           - os: windows-latest
             label: windows-x86_64
-            ext: ".exe"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -130,13 +124,12 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - name: Install & build SolidJS frontend
+      - name: Install & test SolidJS frontend
         working-directory: apps/desktop
         run: |
           npm ci
           npm run typecheck
           npm test
-          npm run build
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -170,9 +163,11 @@ jobs:
         env:
           LABEL: ${{ matrix.label }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
           Copy-Item "apps/desktop/src-tauri/target/release/buenzli-desktop.exe" "stage/buenzli-desktop.exe"
           tar -xzf "shipment-archive/buenzli-backend-erlang-shipment.tar.gz" -C stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item "stage/erlang-shipment" "stage/backend-shipment"
           Compress-Archive -Path "stage/*" -DestinationPath "dist/buenzli-desktop-$env:LABEL.zip" -Force
 
@@ -196,9 +191,7 @@ jobs:
 
       - name: Generate consolidated SHA256SUMS.txt
         working-directory: release-artifacts
-        run: |
-          rm -f *.sha256
-          sha256sum buenzli-* > SHA256SUMS.txt
+        run: sha256sum buenzli-* > SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:

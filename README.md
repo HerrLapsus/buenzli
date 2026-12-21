@@ -87,7 +87,7 @@ All runners use exclusively official documented CLI headless modes or official H
 | `anthropic[:model]` | Official HTTP API | `ANTHROPIC_API_KEY` |
 | `openai[:model]` | Official HTTP API | `OPENAI_API_KEY` |
 | `gemini[:model]` | Official HTTP API | `GEMINI_API_KEY` |
-| `openai-compat:<model>` | Official OpenAI-compatible HTTP API | `OPENAI_COMPAT_BASE_URL` (e.g. Ollama / LiteLLM) + optional `OPENAI_COMPAT_API_KEY` |
+| `openai-compat:<model>` | Official OpenAI-compatible HTTP API | `BUENZLI_OPENAI_BASE_URL` (default `http://127.0.0.1:11434`, e.g. Ollama / LiteLLM) + optional `BUENZLI_OPENAI_API_KEY` |
 
 ---
 
@@ -109,9 +109,9 @@ facets:
 ignore:
   - "**/package-lock.json"
   - "**/Cargo.lock"
-focus_paths:
+focus:
   - "backend/src/**"
-published_paths:
+published:
   - "docs/02-requirements-and-backlog.md"
 hints:
   - "Verify Windows, macOS, and Linux portability."
