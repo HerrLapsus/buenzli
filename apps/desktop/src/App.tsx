@@ -14,6 +14,7 @@ import {
   copyTextToClipboard,
   fetchConfig,
   fetchHealth,
+  fetchPostMergeCheck,
   fetchReview,
   getApiBase,
   listReviews,
@@ -35,6 +36,7 @@ import type {
   Finding,
   FindingStatus,
   HealthResponse,
+  PostMergeReport,
   ReviewRecord,
   ReviewSummary,
   StartReviewPayload,
@@ -59,6 +61,13 @@ export default function App() {
   const [showLauncher, setShowLauncher] = createSignal(false);
   const [startingReview, setStartingReview] = createSignal(false);
   const [launcherError, setLauncherError] = createSignal<string | null>(null);
+
+  const [showPostMerge, setShowPostMerge] = createSignal(false);
+  const [postMergeTarget, setPostMergeTarget] = createSignal("");
+  const [postMergeBusy, setPostMergeBusy] = createSignal(false);
+  const [postMergeReport, setPostMergeReport] =
+    createSignal<PostMergeReport | null>(null);
+  const [postMergeError, setPostMergeError] = createSignal<string | null>(null);
 
   const [facetFilter, setFacetFilter] = createSignal<string>("all");
   const [modelFilter, setModelFilter] = createSignal<string>("all");
@@ -461,6 +470,25 @@ export default function App() {
     }
   };
 
+  const handlePostMergeCheck = async (e: Event) => {
+    e.preventDefault();
+    const target = postMergeTarget().trim();
+    if (!target || postMergeBusy()) return;
+    setPostMergeBusy(true);
+    setPostMergeError(null);
+    try {
+      const report = await fetchPostMergeCheck(target);
+      setPostMergeReport(report);
+    } catch (err) {
+      setPostMergeReport(null);
+      setPostMergeError(
+        err instanceof Error ? err.message : "Post-merge check failed",
+      );
+    } finally {
+      setPostMergeBusy(false);
+    }
+  };
+
   const progressPercent = () => {
     const rev = reviewStore.review;
     if (!rev || rev.total_tasks <= 0) return 0;
@@ -525,6 +553,15 @@ export default function App() {
 
           <button
             type="button"
+            class="btn btn-secondary"
+            onClick={() => setShowPostMerge((v) => !v)}
+            disabled={!health()}
+          >
+            {showPostMerge() ? "Hide Post-Merge" : "Post-Merge Check"}
+          </button>
+
+          <button
+            type="button"
             class="btn btn-primary"
             onClick={() => setShowLauncher((v) => !v)}
             disabled={!health() || !config()}
@@ -564,6 +601,72 @@ export default function App() {
             </button>
           </section>
         )}
+      </Show>
+
+      <Show when={showPostMerge() && health()}>
+        <section class="post-merge-panel">
+          <form class="post-merge-form" onSubmit={handlePostMergeCheck}>
+            <input
+              type="text"
+              value={postMergeTarget()}
+              onInput={(e) => setPostMergeTarget(e.currentTarget.value)}
+              placeholder="Merged PR (#14 or URL) or commit SHA…"
+              required
+            />
+            <button
+              type="submit"
+              class="btn btn-primary"
+              disabled={postMergeBusy() || postMergeTarget().trim().length === 0}
+            >
+              {postMergeBusy() ? "Checking…" : "Check Merge CI"}
+            </button>
+          </form>
+          <Show when={postMergeError()}>
+            {(err) => (
+              <p class="inline-error" role="alert">
+                {err()}
+              </p>
+            )}
+          </Show>
+          <Show when={postMergeReport()}>
+            {(rep) => (
+              <div class="post-merge-result">
+                <div class="verdict-left">
+                  <span
+                    class={`verdict-badge ${
+                      rep().status === "passed"
+                        ? "verdict-ready"
+                        : rep().status === "failed"
+                          ? "verdict-blocked"
+                          : "verdict-incomplete"
+                    }`}
+                  >
+                    {rep().status.toUpperCase()}
+                  </span>
+                  <span class="verdict-meta">{rep().summary}</span>
+                  <Show when={rep().commit_sha}>
+                    {(sha) => <code>{sha().slice(0, 10)}</code>}
+                  </Show>
+                  <Show when={rep().failing_run_name}>
+                    {(name) => <span class="failure-item">Workflow: {name()}</span>}
+                  </Show>
+                </div>
+                <Show when={rep().failing_run_url}>
+                  {(url) => (
+                    <p class="muted">
+                      Run URL: <code>{url()}</code>
+                    </p>
+                  )}
+                </Show>
+                <Show when={rep().error_excerpt}>
+                  {(excerpt) => (
+                    <pre class="cmd-block post-merge-excerpt">{excerpt()}</pre>
+                  )}
+                </Show>
+              </div>
+            )}
+          </Show>
+        </section>
       </Show>
 
       <Show when={showLauncher() && health() && config()}>

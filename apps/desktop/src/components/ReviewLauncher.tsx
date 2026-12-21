@@ -18,6 +18,7 @@ const BAR_DESCRIPTIONS: Record<QualityBar, string> = {
 
 export function ReviewLauncher(props: ReviewLauncherProps) {
   const [baseRef, setBaseRef] = createSignal("main");
+  const [prRef, setPrRef] = createSignal("");
   const [committedOnly, setCommittedOnly] = createSignal(false);
   const [bar, setBar] = createSignal<QualityBar>(props.config.default_bar);
   const [selectedFacets, setSelectedFacets] = createSignal<string[]>([
@@ -68,8 +69,10 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
+    const pr = prRef().trim();
     await props.onStart({
       base_ref: baseRef().trim() || "main",
+      ...(pr ? { pr } : {}),
       committed_only: committedOnly(),
       facets: selectedFacets(),
       runners: selectedRunners(),
@@ -96,7 +99,18 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
             value={baseRef()}
             onInput={(e) => setBaseRef(e.currentTarget.value)}
             placeholder="main"
-            required
+            disabled={prRef().trim().length > 0}
+            required={prRef().trim().length === 0}
+          />
+        </label>
+
+        <label class="field">
+          <span>GitHub PR (optional, via gh CLI)</span>
+          <input
+            type="text"
+            value={prRef()}
+            onInput={(e) => setPrRef(e.currentTarget.value)}
+            placeholder="#14 or https://github.com/..."
           />
         </label>
 
@@ -120,6 +134,7 @@ export function ReviewLauncher(props: ReviewLauncherProps) {
           <input
             type="checkbox"
             checked={committedOnly()}
+            disabled={prRef().trim().length > 0}
             onChange={(e) => setCommittedOnly(e.currentTarget.checked)}
           />
           <span>Committed only (base...HEAD)</span>

@@ -11,8 +11,8 @@ use url::{Host, Url};
 
 use crate::models::{
     ApiErrorBody, ChatEventPayload, ChatResponse, ConfigResponse, FindingStatusEventPayload,
-    HealthResponse, ProgressEventPayload, ReviewErrorEventPayload, ReviewRecord, ReviewSummary,
-    ReviewsListResponse, StartReviewPayload, StatusUpdateResponse,
+    HealthResponse, PostMergeReport, ProgressEventPayload, ReviewErrorEventPayload, ReviewRecord,
+    ReviewSummary, ReviewsListResponse, StartReviewPayload, StatusUpdateResponse,
 };
 
 pub const DEFAULT_API_BASE: &str = "http://127.0.0.1:4800";
@@ -103,6 +103,12 @@ pub enum BackendEvent {
     SseReviewError {
         stream_id: u64,
         payload: ReviewErrorEventPayload,
+    },
+    PostMergeChecked {
+        report: Box<PostMergeReport>,
+    },
+    PostMergeFailed {
+        message: String,
     },
 }
 
@@ -197,6 +203,11 @@ impl ApiClient {
             None => serde_json::json!({ "message": message }),
         };
         self.post_json(&path, &body)
+    }
+
+    pub fn check_post_merge(&self, target: &str) -> Result<PostMergeReport, String> {
+        let path = format!("/api/post-merge/{}", encode_path_segment(target.trim()));
+        self.get_json(&path)
     }
 
     pub fn spawn_sse_stream(

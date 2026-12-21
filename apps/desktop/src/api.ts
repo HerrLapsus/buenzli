@@ -6,6 +6,7 @@ import type {
   FindingStatus,
   FindingStatusEventPayload,
   HealthResponse,
+  PostMergeReport,
   ProgressEventPayload,
   ReviewErrorEventPayload,
   ReviewRecord,
@@ -75,12 +76,18 @@ export function startReview(payload: StartReviewPayload): Promise<ReviewRecord> 
   });
 }
 
+function encodePathSegment(raw: string): string {
+  if (raw === ".") return "%2E";
+  if (raw === "..") return "%2E%2E";
+  return encodeURIComponent(raw);
+}
+
 export function fetchReview(
   reviewId: string,
   signal?: AbortSignal,
 ): Promise<ReviewRecord> {
   return requestJson<ReviewRecord>(
-    `/api/reviews/${encodeURIComponent(reviewId)}`,
+    `/api/reviews/${encodePathSegment(reviewId)}`,
     signal ? { signal } : undefined,
   );
 }
@@ -91,7 +98,7 @@ export function updateFindingStatus(
   status: FindingStatus,
 ): Promise<StatusUpdateResponse> {
   return requestJson<StatusUpdateResponse>(
-    `/api/reviews/${encodeURIComponent(reviewId)}/findings/${encodeURIComponent(findingId)}/status`,
+    `/api/reviews/${encodePathSegment(reviewId)}/findings/${encodePathSegment(findingId)}/status`,
     {
       method: "POST",
       body: JSON.stringify({ status }),
@@ -110,11 +117,17 @@ export function sendFindingChat(
     body.runner = runner.trim();
   }
   return requestJson<ChatResponse>(
-    `/api/reviews/${encodeURIComponent(reviewId)}/findings/${encodeURIComponent(findingId)}/chat`,
+    `/api/reviews/${encodePathSegment(reviewId)}/findings/${encodePathSegment(findingId)}/chat`,
     {
       method: "POST",
       body: JSON.stringify(body),
     },
+  );
+}
+
+export function fetchPostMergeCheck(target: string): Promise<PostMergeReport> {
+  return requestJson<PostMergeReport>(
+    `/api/post-merge/${encodePathSegment(target.trim())}`,
   );
 }
 

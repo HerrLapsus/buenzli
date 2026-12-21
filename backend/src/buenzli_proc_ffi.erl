@@ -1,5 +1,5 @@
 -module(buenzli_proc_ffi).
--export([run_command/5, monotonic_ms/0, halt_code/1]).
+-export([run_command/5, run_command_stdout/5, run_command_prefix/5, monotonic_ms/0, halt_code/1]).
 
 halt_code(Code) ->
     init:stop(Code),
@@ -11,18 +11,30 @@ monotonic_ms() ->
     erlang:monotonic_time(millisecond).
 
 run_command(Executable, Args, Cwd, TimeoutMs, MaxBytes) ->
+    run_command_opts(Executable, Args, Cwd, TimeoutMs, MaxBytes, true, strict).
+
+run_command_stdout(Executable, Args, Cwd, TimeoutMs, MaxBytes) ->
+    run_command_opts(Executable, Args, Cwd, TimeoutMs, MaxBytes, false, strict).
+
+run_command_prefix(Executable, Args, Cwd, TimeoutMs, MaxBytes) ->
+    run_command_opts(Executable, Args, Cwd, TimeoutMs, MaxBytes, true, truncate).
+
+run_command_opts(Executable, Args, Cwd, TimeoutMs, MaxBytes, MergeStderr, LimitMode) ->
     ExeStr = unicode:characters_to_list(Executable),
     case os:find_executable(ExeStr) of
         false ->
             {error, <<"Executable not found: ", Executable/binary>>};
         ResolvedExe ->
-            BaseOpts = [
+            BaseOpts0 = [
                 {args, Args},
                 binary,
                 exit_status,
-                stderr_to_stdout,
                 hide
             ],
+            BaseOpts = case MergeStderr of
+                true -> [stderr_to_stdout | BaseOpts0];
+                false -> BaseOpts0
+            end,
             Opts = case Cwd of
                 <<>> -> BaseOpts;
                 _ -> [{cd, Cwd} | BaseOpts]
@@ -35,7 +47,7 @@ run_command(Executable, Args, Cwd, TimeoutMs, MaxBytes) ->
                 end,
                 Watchdog = start_watchdog(self(), OsPid),
                 Deadline = erlang:monotonic_time(millisecond) + max(TimeoutMs, 1),
-                Result = collect(Port, OsPid, Deadline, max(MaxBytes, 1), 0, []),
+                Result = collect(Port, OsPid, Deadline, max(MaxBytes, 1), LimitMode, 0, []),
                 stop_watchdog(Watchdog),
                 Result
             catch
@@ -47,7 +59,7 @@ run_command(Executable, Args, Cwd, TimeoutMs, MaxBytes) ->
             end
     end.
 
-collect(Port, OsPid, Deadline, MaxBytes, Used, Acc) ->
+collect(Port, OsPid, Deadline, MaxBytes, LimitMode, Used, Acc) ->
     Remaining = Deadline - erlang:monotonic_time(millisecond),
     case Remaining =< 0 of
         true ->
@@ -59,10 +71,19 @@ collect(Port, OsPid, Deadline, MaxBytes, Used, Acc) ->
                     Size = byte_size(Chunk),
                     case Used + Size > MaxBytes of
                         true ->
-                            terminate_port(Port, OsPid),
-                            {error, <<"Command output exceeded byte limit">>};
+                            case LimitMode of
+                                truncate ->
+                                    Take = max(MaxBytes - Used, 0),
+                                    Prefix = binary:part(Chunk, 0, Take),
+                                    terminate_port(Port, OsPid),
+                                    Raw = iolist_to_binary(lists:reverse([Prefix | Acc])),
+                                    {ok, {0, sanitize_utf8(Raw)}};
+                                strict ->
+                                    terminate_port(Port, OsPid),
+                                    {error, <<"Command output exceeded byte limit">>}
+                            end;
                         false ->
-                            collect(Port, OsPid, Deadline, MaxBytes, Used + Size, [Chunk | Acc])
+                            collect(Port, OsPid, Deadline, MaxBytes, LimitMode, Used + Size, [Chunk | Acc])
                     end;
                 {Port, {exit_status, Code}} ->
                     Raw = iolist_to_binary(lists:reverse(Acc)),

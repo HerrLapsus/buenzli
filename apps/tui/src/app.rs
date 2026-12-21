@@ -4,8 +4,8 @@ use ratatui::widgets::ListState;
 
 use crate::api::BackendEvent;
 use crate::models::{
-    CodeSnippet, ConfigResponse, Finding, HealthResponse, ReviewRecord, ReviewSummary,
-    RunnerSource, StartReviewPayload,
+    CodeSnippet, ConfigResponse, Finding, HealthResponse, PostMergeReport, ReviewRecord,
+    ReviewSummary, RunnerSource, StartReviewPayload,
 };
 
 pub const MAX_OSC52_RAW_BYTES: usize = 74_994;
@@ -15,6 +15,7 @@ pub enum InputMode {
     Normal,
     ChatInput,
     Launcher,
+    PostMergeModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +52,7 @@ impl AgreementFilter {
 #[derive(Debug, Clone)]
 pub struct LauncherState {
     pub base_ref: String,
+    pub pr_ref: String,
     pub committed_only: bool,
     pub bar_index: usize,
     pub available_bars: Vec<String>,
@@ -91,6 +93,7 @@ impl LauncherState {
         }
         Self {
             base_ref: "main".to_string(),
+            pr_ref: String::new(),
             committed_only: false,
             bar_index,
             available_bars,
@@ -137,12 +140,18 @@ impl LauncherState {
         } else {
             vec![self.extra_hint.trim().to_string()]
         };
+        let pr = if self.pr_ref.trim().is_empty() {
+            None
+        } else {
+            Some(self.pr_ref.trim().to_string())
+        };
         Ok(StartReviewPayload {
             base_ref: if base_ref.is_empty() {
                 "main".to_string()
             } else {
                 base_ref.to_string()
             },
+            pr,
             committed_only: self.committed_only,
             facets,
             runners,
@@ -181,6 +190,12 @@ pub struct App {
     pub launcher: Option<LauncherState>,
     pub launcher_busy: bool,
 
+    pub post_merge_input: String,
+    pub post_merge_busy: bool,
+    pub post_merge_report: Option<PostMergeReport>,
+    pub post_merge_error: Option<String>,
+    pub post_merge_scroll: u16,
+
     pub notice: Option<String>,
     pub load_seq: u64,
     pub should_quit: bool,
@@ -212,6 +227,11 @@ impl App {
             status_busy: false,
             launcher: None,
             launcher_busy: false,
+            post_merge_input: String::new(),
+            post_merge_busy: false,
+            post_merge_report: None,
+            post_merge_error: None,
+            post_merge_scroll: 0,
             notice: Some("Connecting to local Gleam backend...".to_string()),
             load_seq: 0,
             should_quit: false,
@@ -645,6 +665,21 @@ impl App {
                     }
                 }
             }
+            BackendEvent::PostMergeChecked { report } => {
+                self.post_merge_busy = false;
+                self.post_merge_error = None;
+                self.post_merge_scroll = 0;
+                let status = report.status.to_uppercase();
+                self.post_merge_report = Some(*report);
+                self.notice = Some(format!("Post-merge check: {status}"));
+            }
+            BackendEvent::PostMergeFailed { message } => {
+                self.post_merge_busy = false;
+                self.post_merge_report = None;
+                self.post_merge_scroll = 0;
+                self.post_merge_error = Some(message.clone());
+                self.notice = Some(format!("Post-merge check failed: {message}"));
+            }
         }
         None
     }
@@ -1077,13 +1112,61 @@ mod tests {
         launcher.base_ref = "   ".to_string();
         let payload = launcher.build_payload(vec!["f1".to_string()]).unwrap();
         assert_eq!(payload.base_ref, "main");
+        assert_eq!(payload.pr, None);
         assert_eq!(payload.bar, "standard");
         assert_eq!(payload.facets, vec!["security"]);
         assert_eq!(payload.runners, vec!["claude"]);
         assert!(payload.hints.is_empty());
 
+        launcher.pr_ref = "  #15  ".to_string();
+        let pr_payload = launcher.build_payload(vec![]).unwrap();
+        assert_eq!(pr_payload.pr, Some("#15".to_string()));
+
         launcher.selected_facets = vec![false, false];
         assert!(launcher.build_payload(vec![]).is_err());
+    }
+
+    #[test]
+    fn post_merge_events_update_report_error_and_reset_scroll() {
+        let mut app = App::new("http://127.0.0.1:4800".to_string());
+        app.post_merge_busy = true;
+        app.post_merge_scroll = 7;
+
+        let report = PostMergeReport {
+            target: "#14".to_string(),
+            commit_sha: Some("2621738".to_string()),
+            status: "failed".to_string(),
+            summary: "CI failed".to_string(),
+            failing_run_name: Some("CI".to_string()),
+            failing_run_url: Some(
+                "https://github.com/HerrLapsus/buenzli/actions/runs/1".to_string(),
+            ),
+            error_excerpt: Some("error: test failed".to_string()),
+        };
+        app.apply_event(BackendEvent::PostMergeChecked {
+            report: Box::new(report),
+        });
+        assert!(!app.post_merge_busy);
+        assert_eq!(app.post_merge_scroll, 0);
+        assert!(app.post_merge_error.is_none());
+        let saved = app.post_merge_report.as_ref().unwrap();
+        assert_eq!(
+            saved.failing_run_url.as_deref(),
+            Some("https://github.com/HerrLapsus/buenzli/actions/runs/1")
+        );
+
+        app.post_merge_busy = true;
+        app.post_merge_scroll = 4;
+        app.apply_event(BackendEvent::PostMergeFailed {
+            message: "gh not authenticated".to_string(),
+        });
+        assert!(!app.post_merge_busy);
+        assert_eq!(app.post_merge_scroll, 0);
+        assert!(app.post_merge_report.is_none());
+        assert_eq!(
+            app.post_merge_error.as_deref(),
+            Some("gh not authenticated")
+        );
     }
 
     #[test]

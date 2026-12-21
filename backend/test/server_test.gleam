@@ -1,6 +1,9 @@
-import buenzli/cli.{Serve, ServeOptions}
+import buenzli/cli.{Comment, PostMerge, Review, Serve, ServeOptions}
 import buenzli/config
 import buenzli/diff.{Added, CodeSnippet, DiffLine}
+import buenzli/github.{
+  PostMergePassed, PostMergeReport, PrContext, PrMetadata, PrNumber,
+}
 import buenzli/orchestrator
 import buenzli/prompt.{ChatTurn}
 import buenzli/review.{
@@ -76,6 +79,38 @@ fn test_server_config() -> ServerConfig {
     port: 4800,
     version: "0.1.0",
     diff_loader: fn(_dir, _base, _committed) { Ok(sample_diff) },
+    pr_loader: fn(_dir, _pr) {
+      Ok(PrContext(
+        meta: PrMetadata(
+          number: 14,
+          title: "Sample PR",
+          body: "Adds auth check",
+          base_ref: "main",
+          head_ref: "feat/auth",
+          url: "https://github.com/HerrLapsus/buenzli/pull/14",
+          state: "OPEN",
+          merge_commit_sha: None,
+        ),
+        raw_diff: sample_diff,
+      ))
+    },
+    pr_commenter: fn(_dir, _pr, _body) {
+      Ok("https://github.com/HerrLapsus/buenzli/pull/14#issuecomment-1")
+    },
+    post_merge_checker: fn(_dir, _target) {
+      Ok(
+        PostMergeReport(
+          target: "#14",
+          commit_sha: Some("2621738"),
+          status: PostMergePassed,
+          summary: "Post-merge checks PASSED (1 workflow run(s))",
+          failing_run_name: None,
+          failing_run_url: None,
+          error_excerpt: None,
+          runs: [],
+        ),
+      )
+    },
     config_loader: fn(_dir) { Ok(config.default()) },
     context_loader: fn(_dir) { [] },
     catalog_loader: stub_catalog,
@@ -760,6 +795,197 @@ pub fn cli_parse_serve_flags_and_roundtrip_runner_format_test() {
   runner.format_spec(c) |> should.equal("claude")
   let assert Ok(compat) = runner.parse_spec("openai-compat:qwen2.5-coder")
   runner.format_spec(compat) |> should.equal("openai-compat:qwen2.5-coder")
+}
+
+pub fn github_pr_review_publish_and_post_merge_endpoints_test() {
+  let assert Ok(store) = state.start()
+  let cfg = test_server_config()
+
+  // 1. Start PR-based review
+  let start_resp =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: ["api", "reviews"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"pr\":\"#14\",\"facets\":[\"security\"],\"runners\":[\"claude\"]}",
+      ),
+    )
+  start_resp.status |> should.equal(202)
+  string.contains(start_resp.body, "\"base_ref\":\"PR #14\"") |> should.be_true
+
+  let assert Ok(rev) = wait_for_non_running(store, "rev-1", 20)
+  let assert [finding] = rev.findings
+  let encoded_fid = uri.percent_encode(finding.id)
+
+  // 2. Publish requires explicit confirm: true
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "reviews", "rev-1", "findings", encoded_fid, "publish"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\"}",
+    ),
+  ).status
+  |> should.equal(400)
+
+  let pub_resp =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Post,
+        segments: [
+          "api",
+          "reviews",
+          "rev-1",
+          "findings",
+          encoded_fid,
+          "publish",
+        ],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "{\"pr\":\"#14\",\"confirm\":true}",
+      ),
+    )
+  pub_resp.status |> should.equal(200)
+  string.contains(pub_resp.body, "issuecomment-1") |> should.be_true
+
+  // 3. Post-merge check endpoint (valid & invalid targets)
+  let pm_resp =
+    server.handle_api_request(
+      cfg,
+      store,
+      ApiRequest(
+        method: Get,
+        segments: ["api", "post-merge", "%2314"],
+        hosts: ["127.0.0.1:4800"],
+        origins: [],
+        body: "",
+      ),
+    )
+  pm_resp.status |> should.equal(200)
+  string.contains(pm_resp.body, "\"status\":\"passed\"") |> should.be_true
+
+  // Percent-encoded PR URL target on /api/post-merge/:target
+  let encoded_pr_url =
+    uri.percent_encode("https://github.com/HerrLapsus/buenzli/pull/14")
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Get,
+      segments: ["api", "post-merge", encoded_pr_url],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "",
+    ),
+  ).status
+  |> should.equal(200)
+
+  // Upstream gh error paths return 502 (post-merge, PR loader, PR commenter) & missing finding returns 404
+  let failing_gh_cfg =
+    ServerConfig(
+      ..cfg,
+      pr_loader: fn(_dir, _pr) { Error("gh pr view failed") },
+      pr_commenter: fn(_dir, _pr, _body) { Error("gh pr comment failed") },
+      post_merge_checker: fn(_dir, _target) { Error("gh run list failed") },
+    )
+  server.handle_api_request(
+    failing_gh_cfg,
+    store,
+    ApiRequest(
+      method: Get,
+      segments: ["api", "post-merge", "%2314"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "",
+    ),
+  ).status
+  |> should.equal(502)
+
+  server.handle_api_request(
+    failing_gh_cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: ["api", "reviews"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\"}",
+    ),
+  ).status
+  |> should.equal(502)
+
+  server.handle_api_request(
+    failing_gh_cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: [
+        "api",
+        "reviews",
+        "rev-1",
+        "findings",
+        encoded_fid,
+        "publish",
+      ],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\",\"confirm\":true}",
+    ),
+  ).status
+  |> should.equal(502)
+
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Post,
+      segments: [
+        "api",
+        "reviews",
+        "rev-1",
+        "findings",
+        "missing-finding-id",
+        "publish",
+      ],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "{\"pr\":\"#14\",\"confirm\":true}",
+    ),
+  ).status
+  |> should.equal(404)
+
+  server.handle_api_request(
+    cfg,
+    store,
+    ApiRequest(
+      method: Get,
+      segments: ["api", "post-merge", "--evil"],
+      hosts: ["127.0.0.1:4800"],
+      origins: [],
+      body: "",
+    ),
+  ).status
+  |> should.equal(400)
+
+  // 4. CLI flags for review --pr, post-merge, and comment
+  let assert Ok(Review(rev_opts)) = cli.parse_args(["review", "--pr", "#14"])
+  rev_opts.pr_target |> should.equal(Some(PrNumber(14)))
+  let assert Ok(PostMerge(pm_opts)) =
+    cli.parse_args(["post-merge", "2621738", "--require-pass", "--json"])
+  pm_opts.require_pass |> should.be_true
+  pm_opts.json_output |> should.be_true
+  let assert Ok(Comment(c_opts)) =
+    cli.parse_args(["comment", "--pr", "14", "--body", "LGTM", "--confirm"])
+  c_opts.confirmed |> should.be_true
 }
 
 pub fn finding_chat_prompt_fences_all_untrusted_fields_within_cli_budget_test() {

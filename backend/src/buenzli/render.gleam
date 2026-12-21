@@ -272,7 +272,7 @@ fn format_status_tag(status: FindingStatus) -> String {
   }
 }
 
-fn safe_code_fence(code: String) -> String {
+pub fn safe_code_fence(code: String) -> String {
   let max_ticks = max_backtick_run(code, 0, 0)
   string.repeat("`", int.max(3, max_ticks + 1))
 }
