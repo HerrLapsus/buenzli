@@ -433,7 +433,15 @@ impl BackendManager {
                 }
                 let running = poll_managed_child(&mut guard, self.inner.configured_port);
                 if !running && !guard.starting {
-                    return Err(guard.last_error.clone().unwrap_or_else(|| {
+                    let last_error = guard.last_error.clone();
+                    let port = guard.port;
+                    drop(guard);
+                    if last_error.is_none()
+                        && probe_backend_health(port, PROBE_TIMEOUT) == HealthProbe::Healthy
+                    {
+                        return Ok(port);
+                    }
+                    return Err(last_error.unwrap_or_else(|| {
                         "Local backend exited before listening on 127.0.0.1. Ensure Erlang/Gleam is installed or run `make serve`."
                             .to_string()
                     }));
@@ -1177,6 +1185,7 @@ mod tests {
         let health_stop_bg = health_stop.clone();
         let health_handle = std::thread::spawn(move || {
             let _ = health_listener.set_nonblocking(true);
+            let mut held_streams: Vec<TcpStream> = Vec::new();
             while !health_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Ok((mut stream, _)) = health_listener.accept() {
                     let _ = stream.set_nonblocking(false);
@@ -1191,11 +1200,12 @@ mod tests {
                     );
                     let _ = stream.write_all(resp.as_bytes());
                     let _ = stream.flush();
-                    // Hold socket briefly open to verify client returns immediately upon complete JSON
-                    std::thread::sleep(Duration::from_millis(120));
+                    // Keep socket open without blocking the accept loop to verify fast JSON completion
+                    held_streams.push(stream);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            drop(held_streams);
         });
 
         let probe_start = Instant::now();
@@ -1213,6 +1223,23 @@ mod tests {
         assert!(status.reachable);
         assert!(!status.managed_running);
         assert_eq!(status.port, health_port);
+
+        // Concurrent waiter succeeds when another starter discovers an external healthy backend
+        {
+            let mut guard = mgr.inner.state.lock().unwrap();
+            guard.starting = true;
+            guard.last_error = None;
+        }
+        let mgr_bg = mgr.clone();
+        let clear_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let mut guard = mgr_bg.inner.state.lock().unwrap();
+            guard.starting = false;
+        });
+        let waiter_status = mgr.ensure_started().unwrap();
+        clear_handle.join().unwrap();
+        assert!(waiter_status.reachable);
+        assert_eq!(waiter_status.port, health_port);
 
         mgr.stop_managed_child();
         assert_eq!(
