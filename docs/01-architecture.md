@@ -8,7 +8,7 @@
 
 ## 1. Design Goals & Platform Support
 
-- **Agent-First, Not an IDE or PR Inbox:** Inspired by [sylvra](https://github.com/mduu/sylvra), but stripped down to what matters most: thorough, multi-facet agentic reviews, interactive drill-down on findings, and cross-model comparison. Full-PR diff reading stays in your IDE or GitHub; `buenzli` renders only the specific diff hunks and code snippets cited by agent findings.
+- **Agent-First, Not an IDE or PR Inbox:** Deliberately focused on thorough, multi-facet agentic reviews, interactive drill-down on findings, and cross-model comparison. Full-PR diff reading stays in your IDE or GitHub; `buenzli` renders only the specific diff hunks and code snippets cited by agent findings.
 - **Cross-Platform First:** Windows, macOS, and Linux are first-class targets across Desktop, TUI, and CLI.
 - **One Gleam/OTP Brain, Thin Clients:** All review orchestration, diff-hunk extraction, finding merging, and multi-runner execution live in **Gleam (Erlang/BEAM)**. Both the **Tauri + SolidJS** desktop app and the **Rust `ratatui` TUI** are thin presentation clients over the same local loopback API.
 
@@ -43,7 +43,7 @@
 
 - **Decision:** Instead of sending one monolithic prompt to a single runner, model each review facet (Security, Performance, Sloppiness, Architecture, Correctness/Concurrency, Contracts, Tests, Holistic/Description) as an independent Gleam/OTP actor executing through a pluggable runner interface that supports **both local CLI agents** (`claude`, `codex`, `gemini`, etc.) **and direct LLM HTTP APIs** (Anthropic, OpenAI, Google Gemini, OpenAI-compatible/LiteLLM/Ollama). Preserve `(runner, model, facet)` provenance on every finding so results can be compared and merged across models.
 - **Alternatives considered:**
-  1. **Single CLI runner (Claude Code only, like Sylvra):** Faster initial wiring, but locks out Codex/Gemini/direct APIs and prevents cross-provider model comparison.
+  1. **Single CLI runner (e.g., Claude Code only):** Faster initial wiring, but locks out Codex/Gemini/direct APIs and prevents cross-provider model comparison.
   2. **Monolithic single prompt for all facets:** Fewer tokens up front, but blurs focus, hurts depth on subtle facets (security, slop, contracts), and prevents running different models per facet.
 - **Trade-offs:** Slightly higher prompt/merge coordination overhead, mitigated by Gleam's pure deterministic merger and OTP parallel execution.
 

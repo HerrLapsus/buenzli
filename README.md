@@ -5,7 +5,7 @@
 
 **buenzli** *(Swiss German for a stickler for rules, precision, and order)* — a lean, cross-platform, agent-first code review workbench (Desktop GUI + TUI + CLI) built with **Gleam**, **Tauri v2 + SolidJS**, and **Rust (`ratatui`)**.
 
-Inspired by [sylvra](https://github.com/mduu/sylvra), redesigned from the ground up to run across **Windows, macOS, and Linux** and stay laser-focused on **multi-facet specialist agent reviews**, **cross-model comparison**, and **inline snippet verification**—leaving full-PR diff reading to your IDE or GitHub.
+Built from the ground up to run across **Windows, macOS, and Linux** and stay laser-focused on **multi-facet specialist agent reviews**, **cross-model comparison**, and **inline snippet verification**—leaving full-PR diff reading to your IDE or GitHub.
 
 ## Tech Stack
 

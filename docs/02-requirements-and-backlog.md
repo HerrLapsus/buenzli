@@ -1,7 +1,7 @@
 # buenzli — Requirements, Invariants & Backlog
 
 > **Status:** Living Specification (v0.2.0)  
-> **Purpose:** Capture architectural invariants (`INV-*`), explicit non-goals (keeping **buenzli** lean compared to Sylvra), and traceable requirements (`REQ-*`) across Gleam backend, Desktop GUI, TUI, and CLI.
+> **Purpose:** Capture architectural invariants (`INV-*`), explicit non-goals (keeping **buenzli** lean and focused), and traceable requirements (`REQ-*`) across Gleam backend, Desktop GUI, TUI, and CLI.
 
 ---
 
@@ -15,14 +15,14 @@
 
 ---
 
-## 2. Explicit Non-Goals (Intentionally Dropped from Sylvra)
+## 2. Explicit Non-Goals
 
 - **No PR Inbox / Triage Manager:** No multi-repo PR inbox, drag-to-order to-do list, waiting-on-others dimming, Safe Links drop target, offline PR cache, or stacked-PR inbox UI.
 - **No Full Diff Viewer / Mini-IDE:** No full-PR side-by-side ribbon renderer, file tree with GitHub `Viewed` sync, overview ruler, commit-by-commit stepping, or go-to-declaration / find-usages symbol indexing (use your IDE or GitHub for full diff reading).
 - **No Comment Writing Coach:** No tone checker, rephrase wizard, or EN↔DE translation helper.
 - **No Full CD / Delivery Orchestrator:** No deployment stage DAGs, deployment approval buttons, or Datadog/monitoring MCP before-vs-after metric verification (replaced by a minimal post-merge status check in `REQ-POST-01`).
 - **No Embedded Terminal, Worktree Manager, or Auto-PR Builder:** No embedded terminal tabs, automatic git worktree lifecycle management, or agent-built follow-up draft PRs.
-- **No Visual Diagram Renderer or Window Layout Engine:** No interactive UML/sequence/flow diagram generation (`ChangeVisuals`) and no multi-display saved layout presets.
+- **No Visual Diagram Renderer or Window Layout Engine:** No auto-generated interactive UML/sequence/flow diagram renderer and no multi-display saved layout presets.
 
 ---
 
