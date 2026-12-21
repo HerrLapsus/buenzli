@@ -36,6 +36,7 @@ jobs:
         with:
           otp-version: "27"
           gleam-version: "1.19.2"
+          rebar3-version: "3.24"
 
       - name: Format check
         run: gleam format --check

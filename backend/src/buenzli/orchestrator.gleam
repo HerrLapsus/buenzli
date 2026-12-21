@@ -29,6 +29,15 @@ pub type RunResult {
 pub type Executor =
   fn(RunnerSpec, Facet, String) -> Result(String, String)
 
+pub type ProgressEvent {
+  TaskStarted(source: RunnerSource)
+  TaskCompleted(source: RunnerSource, finding_count: Int)
+  TaskFailed(source: RunnerSource, reason: String)
+}
+
+pub type ProgressCallback =
+  fn(ProgressEvent) -> Nil
+
 type WorkItem {
   WorkItem(id: Int, spec: RunnerSpec, facet: Facet, source: RunnerSource)
 }
@@ -48,6 +57,7 @@ type PoolContext {
     timeout_ms: Int,
     prompts: Dict(Facet, String),
     executor: Executor,
+    on_progress: ProgressCallback,
     subject: Subject(#(Int, Result(String, String))),
     selector: Selector(WorkerEvent),
   )
@@ -68,10 +78,19 @@ pub fn run(
   build_prompt: fn(Facet) -> String,
   executor: Executor,
 ) -> RunResult {
+  run_with_progress(config, build_prompt, executor, fn(_) { Nil })
+}
+
+pub fn run_with_progress(
+  config: OrchestratorConfig,
+  build_prompt: fn(Facet) -> String,
+  executor: Executor,
+  on_progress: ProgressCallback,
+) -> RunResult {
   let reply_subject = process.new_subject()
   let _coordinator =
     process.spawn(fn() {
-      let result = run_isolated(config, build_prompt, executor)
+      let result = run_isolated(config, build_prompt, executor, on_progress)
       process.send(reply_subject, result)
     })
   process.receive_forever(reply_subject)
@@ -81,6 +100,7 @@ fn run_isolated(
   config: OrchestratorConfig,
   build_prompt: fn(Facet) -> String,
   executor: Executor,
+  on_progress: ProgressCallback,
 ) -> RunResult {
   let concurrency = int.max(config.max_concurrency, 1)
   let timeout_ms = int.max(config.timeout_ms, 1)
@@ -106,6 +126,7 @@ fn run_isolated(
       timeout_ms: timeout_ms,
       prompts: prompts,
       executor: executor,
+      on_progress: on_progress,
       subject: subject,
       selector: selector,
     )
@@ -155,7 +176,13 @@ fn drive_pool(
   collector: Collector,
 ) -> Collector {
   let #(reaped_active, reaped_pids, reaped_collector) =
-    reap_expired(active_by_id, id_by_pid, proc.monotonic_ms(), collector)
+    reap_expired(
+      active_by_id,
+      id_by_pid,
+      proc.monotonic_ms(),
+      collector,
+      ctx.on_progress,
+    )
 
   let #(next_pending, next_active, next_pids) =
     fill_slots(pending, reaped_active, reaped_pids, ctx)
@@ -178,7 +205,12 @@ fn drive_pool(
             Ok(worker) -> {
               process.demonitor_process(worker.monitor)
               let updated =
-                record_outcome(reaped_collector, worker.item.source, res)
+                record_outcome(
+                  reaped_collector,
+                  worker.item.source,
+                  res,
+                  ctx.on_progress,
+                )
               drive_pool(
                 next_pending,
                 dict.delete(next_active, id),
@@ -236,12 +268,10 @@ fn handle_worker_down(
                 collector,
               )
             Ok(worker) -> {
+              let reason = "Worker process crashed unexpectedly"
+              ctx.on_progress(TaskFailed(worker.item.source, reason))
               let updated =
-                record_failure(
-                  collector,
-                  worker.item.source,
-                  "Worker process crashed unexpectedly",
-                )
+                record_failure(collector, worker.item.source, reason)
               drive_pool(
                 pending,
                 dict.delete(active_by_id, id),
@@ -274,6 +304,7 @@ fn fill_slots(
           let outcome = ctx.executor(item.spec, item.facet, prompt_text)
           process.send(ctx.subject, #(item.id, outcome))
         })
+      ctx.on_progress(TaskStarted(item.source))
       let monitor = process.monitor(pid)
       let worker =
         ActiveWorker(
@@ -311,6 +342,7 @@ fn reap_expired(
   pids: Dict(Pid, Int),
   now: Int,
   collector: Collector,
+  on_progress: ProgressCallback,
 ) -> #(Dict(Int, ActiveWorker), Dict(Pid, Int), Collector) {
   list.fold(dict.values(active), #(active, pids, collector), fn(acc, worker) {
     let #(cur_active, cur_pids, cur_collector) = acc
@@ -319,10 +351,12 @@ fn reap_expired(
       True -> {
         process.demonitor_process(worker.monitor)
         process.kill(worker.pid)
+        let reason = "Facet timed out"
+        on_progress(TaskFailed(worker.item.source, reason))
         #(
           dict.delete(cur_active, worker.item.id),
           dict.delete(cur_pids, worker.pid),
-          record_failure(cur_collector, worker.item.source, "Facet timed out"),
+          record_failure(cur_collector, worker.item.source, reason),
         )
       }
     }
@@ -333,13 +367,21 @@ fn record_outcome(
   collector: Collector,
   source: RunnerSource,
   result: Result(String, String),
+  on_progress: ProgressCallback,
 ) -> Collector {
   case result {
-    Error(err) -> record_failure(collector, source, err)
+    Error(err) -> {
+      on_progress(TaskFailed(source, err))
+      record_failure(collector, source, err)
+    }
     Ok(raw_json) ->
       case codec.decode_facet_output(raw_json, source) {
-        Error(err) -> record_failure(collector, source, err)
-        Ok(out) ->
+        Error(err) -> {
+          on_progress(TaskFailed(source, err))
+          record_failure(collector, source, err)
+        }
+        Ok(out) -> {
+          on_progress(TaskCompleted(source, list.length(out.findings)))
           Collector(
             findings: list.append(out.findings, collector.findings),
             hint_answers: prepend_preserving_order(
@@ -356,6 +398,7 @@ fn record_outcome(
             },
             failures: collector.failures,
           )
+        }
       }
   }
 }

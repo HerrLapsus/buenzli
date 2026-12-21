@@ -9,6 +9,7 @@ import buenzli/review.{
   type BarVerdict, type Facet, type QualityBar, Blocked, Ready,
 }
 import buenzli/runner.{type RunnerSpec, ClaudeCli}
+import buenzli/server
 import gleam/int
 import gleam/io
 import gleam/list
@@ -36,15 +37,26 @@ pub type ReviewOptions {
   )
 }
 
+pub type ServeOptions {
+  ServeOptions(repo_dir: String, port: Int)
+}
+
 pub type Command {
   Help
   Version
   Review(ReviewOptions)
+  Serve(ServeOptions)
 }
 
 pub const app_version = "0.1.0"
 
+pub const default_port = 4800
+
 const max_settle_file_bytes = 524_288
+
+pub fn default_serve_options() -> ServeOptions {
+  ServeOptions(repo_dir: ".", port: default_port)
+}
 
 pub fn default_review_options() -> ReviewOptions {
   ReviewOptions(
@@ -80,6 +92,15 @@ pub fn parse_args(args: List(String)) -> Result(Command, String) {
             Error(err) -> Error(err)
           }
       }
+    ["serve", ..rest] ->
+      case list.any(rest, fn(a) { a == "--help" || a == "-h" }) {
+        True -> Ok(Help)
+        False ->
+          case parse_serve_flags(rest, default_serve_options()) {
+            Ok(opts) -> Ok(Serve(opts))
+            Error(err) -> Error(err)
+          }
+      }
     [other, ..] ->
       Error("Unknown command '" <> other <> "'. Run `buenzli help` for usage.")
   }
@@ -103,8 +124,12 @@ pub fn help_text() -> String {
   <> " — Lean, cross-platform, agent-first code review CLI\n\n"
   <> "Usage:\n"
   <> "  buenzli review [options]\n"
+  <> "  buenzli serve [--repo <dir>] [--port <port>]\n"
   <> "  buenzli help\n"
   <> "  buenzli version\n\n"
+  <> "Serve options (loopback HTTP + SSE API for Desktop GUI & TUI):\n"
+  <> "  --repo <dir>             Repository path (default: .)\n"
+  <> "  --port <port>            Loopback TCP port 1-65535 (default: 4800)\n\n"
   <> "Review options (default diffs tracked/staged working-tree changes from merge-base):\n"
   <> "  --repo <dir>             Repository path (default: .)\n"
   <> "  --base <ref>             Git base ref to diff against (default: main)\n"
@@ -138,6 +163,8 @@ pub fn run(args: List(String)) -> Int {
       0
     }
     Ok(Review(opts)) -> execute_review(opts)
+    Ok(Serve(opts)) ->
+      server.serve_forever(opts.repo_dir, opts.port, app_version)
   }
 }
 
@@ -155,7 +182,7 @@ fn execute_review(opts: ReviewOptions) -> Int {
       case opts.dry_run {
         True -> {
           let context_docs = git.load_context_docs(opts.repo_dir)
-          let runner_labels = list.map(opts.runners, format_runner_spec)
+          let runner_labels = list.map(opts.runners, runner.format_spec)
           let ctx_paths = list.map(context_docs, fn(d) { d.path })
           io.println(render.render_dry_run(
             opts.base_ref,
@@ -464,18 +491,30 @@ fn parse_runners_csv(csv: String) -> Result(List(RunnerSpec), String) {
   }
 }
 
+fn parse_serve_flags(
+  args: List(String),
+  opts: ServeOptions,
+) -> Result(ServeOptions, String) {
+  case args {
+    [] -> Ok(opts)
+    ["--repo", val, ..rest] ->
+      parse_serve_flags(rest, ServeOptions(..opts, repo_dir: val))
+    ["--port", val, ..rest] ->
+      case int.parse(string.trim(val)) {
+        Ok(p) if p >= 1 && p <= 65_535 ->
+          parse_serve_flags(rest, ServeOptions(..opts, port: p))
+        _ ->
+          Error("--port must be an integer between 1 and 65535, got: " <> val)
+      }
+    ["--repo"] -> Error("Missing value for --repo")
+    ["--port"] -> Error("Missing value for --port")
+    [unknown, ..] -> Error("Unknown serve option: " <> unknown)
+  }
+}
+
 fn parse_positive_int(flag: String, raw: String) -> Result(Int, String) {
   case int.parse(string.trim(raw)) {
     Ok(n) if n > 0 -> Ok(n)
     _ -> Error(flag <> " must be a positive integer, got: " <> raw)
   }
-}
-
-fn format_runner_spec(spec: RunnerSpec) -> String {
-  let src = runner.to_source(spec, review.Security)
-  let name = case src.kind {
-    review.Cli(n) -> n
-    review.HttpApi(p) -> p
-  }
-  name <> ":" <> src.model
 }

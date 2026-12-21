@@ -22,15 +22,87 @@ pub type RunnerSpec {
   GeminiApi(model: String, api_key_env: String)
 }
 
+pub type RunnerCatalogEntry {
+  RunnerCatalogEntry(
+    spec: String,
+    kind: String,
+    env_var: Option(String),
+    configured: Bool,
+  )
+}
+
 const max_cli_prompt_bytes = 24_000
 
 const max_cli_output_bytes = 2_000_000
+
+const default_anthropic_model = "claude-sonnet-4-20250514"
+
+const default_openai_model = "gpt-4.1"
+
+const default_gemini_model = "gemini-2.5-pro"
+
+const default_openai_compat_model = "qwen2.5-coder"
+
+const default_openai_compat_base_url = "http://127.0.0.1:11434"
 
 const default_anthropic_url = "https://api.anthropic.com/v1/messages"
 
 const default_openai_base_url = "https://api.openai.com"
 
 const default_gemini_base_url = "https://generativelanguage.googleapis.com"
+
+pub fn format_spec(spec: RunnerSpec) -> String {
+  case spec {
+    ClaudeCli(None) -> "claude"
+    ClaudeCli(Some(m)) -> "claude:" <> m
+    CodexCli(None) -> "codex"
+    CodexCli(Some(m)) -> "codex:" <> m
+    GeminiCli(None) -> "gemini-cli"
+    GeminiCli(Some(m)) -> "gemini-cli:" <> m
+    AnthropicApi(m, _) -> "anthropic:" <> m
+    OpenAiApi(m, "BUENZLI_OPENAI_API_KEY", _) -> "openai-compat:" <> m
+    OpenAiApi(m, _, _) -> "openai:" <> m
+    GeminiApi(m, _) -> "gemini:" <> m
+  }
+}
+
+pub fn catalog() -> List(RunnerCatalogEntry) {
+  let compat_base = resolve_openai_compat_base_url()
+  let compat_configured = case validate_api_base_url(compat_base) {
+    Ok(clean) ->
+      string.starts_with(clean, "http://") || has_env("BUENZLI_OPENAI_API_KEY")
+    Error(_) -> False
+  }
+  [
+    RunnerCatalogEntry("claude", "cli", None, True),
+    RunnerCatalogEntry("codex", "cli", None, True),
+    RunnerCatalogEntry("gemini-cli", "cli", None, True),
+    RunnerCatalogEntry(
+      "anthropic:" <> default_anthropic_model,
+      "http_api",
+      Some("ANTHROPIC_API_KEY"),
+      has_env("ANTHROPIC_API_KEY"),
+    ),
+    RunnerCatalogEntry(
+      "openai:" <> default_openai_model,
+      "http_api",
+      Some("OPENAI_API_KEY"),
+      has_env("OPENAI_API_KEY"),
+    ),
+    RunnerCatalogEntry(
+      "gemini:" <> default_gemini_model,
+      "http_api",
+      Some("GEMINI_API_KEY"),
+      has_env("GEMINI_API_KEY"),
+    ),
+    RunnerCatalogEntry(
+      "openai-compat:" <> default_openai_compat_model,
+      "http_api",
+      Some("BUENZLI_OPENAI_API_KEY"),
+      compat_configured,
+    ),
+  ]
+}
 
 pub fn parse_spec(raw: String) -> Result(RunnerSpec, String) {
   let trimmed = string.trim(raw)
@@ -279,7 +351,7 @@ fn parse_validated_spec(
       Ok(AnthropicApi(model: model, api_key_env: "ANTHROPIC_API_KEY"))
     "anthropic", None ->
       Ok(AnthropicApi(
-        model: "claude-sonnet-4-20250514",
+        model: default_anthropic_model,
         api_key_env: "ANTHROPIC_API_KEY",
       ))
     "openai", Some(model) ->
@@ -290,25 +362,16 @@ fn parse_validated_spec(
       ))
     "openai", None ->
       Ok(OpenAiApi(
-        model: "gpt-4.1",
+        model: default_openai_model,
         api_key_env: "OPENAI_API_KEY",
         base_url: default_openai_base_url,
       ))
-    "openai-compat", Some(model) -> {
-      let base = case envoy.get("BUENZLI_OPENAI_BASE_URL") {
-        Ok(url) ->
-          case string.trim(url) {
-            "" -> "http://127.0.0.1:11434"
-            clean -> clean
-          }
-        Error(Nil) -> "http://127.0.0.1:11434"
-      }
+    "openai-compat", Some(model) ->
       Ok(OpenAiApi(
         model: model,
         api_key_env: "BUENZLI_OPENAI_API_KEY",
-        base_url: base,
+        base_url: resolve_openai_compat_base_url(),
       ))
-    }
     "openai-compat", None ->
       Error(
         "openai-compat runner requires a model name (e.g. openai-compat:qwen2.5-coder)",
@@ -319,7 +382,7 @@ fn parse_validated_spec(
         Error(err) -> Error(err)
       }
     "gemini", None ->
-      Ok(GeminiApi(model: "gemini-2.5-pro", api_key_env: "GEMINI_API_KEY"))
+      Ok(GeminiApi(model: default_gemini_model, api_key_env: "GEMINI_API_KEY"))
     _, _ ->
       Error(
         "Unknown runner '"
@@ -565,6 +628,24 @@ fn execute_gemini(
   }
 }
 
+fn resolve_openai_compat_base_url() -> String {
+  case envoy.get("BUENZLI_OPENAI_BASE_URL") {
+    Ok(url) ->
+      case string.trim(url) {
+        "" -> default_openai_compat_base_url
+        clean -> clean
+      }
+    Error(Nil) -> default_openai_compat_base_url
+  }
+}
+
+fn has_env(name: String) -> Bool {
+  case envoy.get(name) {
+    Ok(val) -> string.trim(val) != ""
+    Error(Nil) -> False
+  }
+}
+
 fn require_api_key(env_name: String) -> Result(String, String) {
   case envoy.get(env_name) {
     Ok(key) ->
@@ -600,7 +681,16 @@ fn post_json(
         Error(err) -> Error("HTTP request failed: " <> string.inspect(err))
         Ok(resp) ->
           case resp.status >= 200 && resp.status < 300 {
-            True -> Ok(resp.body)
+            True -> {
+              let body_bytes =
+                resp.body
+                |> bit_array.from_string
+                |> bit_array.byte_size
+              case body_bytes > max_cli_output_bytes {
+                True -> Error("HTTP response exceeded maximum allowed size")
+                False -> Ok(resp.body)
+              }
+            }
             False ->
               Error(
                 "HTTP "

@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check lint test check build review-dry-run dev-ui dev-backend dev-up dev-shell dev-down
+.PHONY: fmt fmt-check lint test check build review-dry-run serve dev-ui dev-backend dev-up dev-shell dev-down
 
 fmt:
 	cd backend && gleam format
@@ -23,7 +23,9 @@ build:
 	cd apps/desktop && npm run build
 
 dev-backend:
-	cd backend && gleam run
+	cd backend && gleam run -- serve --repo .. --port 4800
+
+serve: dev-backend
 
 review-dry-run:
 	cd backend && gleam run -- review --repo .. --base main --dry-run

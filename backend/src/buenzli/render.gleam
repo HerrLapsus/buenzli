@@ -12,6 +12,20 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 
+pub fn index_snippets(
+  findings: List(Finding),
+  files: List(FileDiff),
+  context_lines: Int,
+) -> Dict(String, CodeSnippet) {
+  let file_index = index_files(files)
+  list.fold(findings, dict.new(), fn(acc, f) {
+    case extract_from_index(file_index, f.location, context_lines) {
+      Some(snippet) -> dict.insert(acc, f.id, snippet)
+      None -> acc
+    }
+  })
+}
+
 pub fn collect_snippets(
   findings: List(Finding),
   files: List(FileDiff),
