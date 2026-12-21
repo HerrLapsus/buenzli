@@ -152,12 +152,21 @@ pub struct BackendManager {
 
 struct StartingResetGuard<'a> {
     state: &'a Mutex<BackendState>,
+    active: bool,
+}
+
+impl StartingResetGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
 }
 
 impl Drop for StartingResetGuard<'_> {
     fn drop(&mut self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.starting = false;
+        if self.active {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.starting = false;
+        }
     }
 }
 
@@ -263,8 +272,9 @@ impl BackendManager {
             return Ok(self.status_with_reachable(true));
         }
 
-        let _reset_guard = StartingResetGuard {
+        let mut reset_guard = StartingResetGuard {
             state: &self.inner.state,
+            active: true,
         };
 
         let spec = discover_launch_spec(
@@ -320,6 +330,8 @@ impl BackendManager {
                 return Err("Backend startup cancelled during shutdown.".to_string());
             }
             guard.child = Some(child);
+            guard.starting = false;
+            reset_guard.disarm();
             guard.launch_mode = Some(spec.mode_label().to_string());
             guard.repo_dir = Some(spec.repo_dir().to_path_buf());
             guard.last_error = None;
@@ -403,14 +415,14 @@ fn terminate_child_tree(child: &mut Child) {
     {
         let pgid = format!("-{}", child.id());
         let _ = Command::new("kill")
-            .args(["-TERM", &pgid])
+            .args(["-TERM", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         std::thread::sleep(Duration::from_millis(50));
         let _ = Command::new("kill")
-            .args(["-KILL", &pgid])
+            .args(["-KILL", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -841,5 +853,48 @@ mod tests {
         let err = mgr.ensure_started_with_paths(None, None).unwrap_err();
         handle.join().unwrap();
         assert_eq!(err, "simulated spawn failure");
+    }
+
+    #[test]
+    fn wait_until_ready_fails_fast_when_spawned_child_exits_early() {
+        let unused_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let mgr = BackendManager::new(unused_port, None);
+
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let child = Command::new("false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let epoch = {
+            let mut guard = mgr.inner.state.lock().unwrap();
+            guard.child = Some(child);
+            guard.starting = false;
+            guard.stop_epoch
+        };
+
+        let started = Instant::now();
+        let err = mgr
+            .wait_until_ready(Duration::from_secs(5), epoch)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected fast exit detection, took {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("exited before listening"));
     }
 }
