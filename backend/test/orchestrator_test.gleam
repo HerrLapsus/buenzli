@@ -52,14 +52,14 @@ pub fn orchestrator_isolates_timeouts_and_worker_crashes_without_secret_leaks_te
       facets: [Security, Performance, Architecture],
       runners: [ClaudeCli(Some("sonnet"))],
       max_concurrency: 3,
-      timeout_ms: 100,
+      timeout_ms: 250,
     )
 
   let result =
     orchestrator.run(config, fn(_) { "p" }, fn(_spec, facet, _prompt) {
       case facet {
         Security -> {
-          process.sleep(400)
+          process.sleep(800)
           Ok("{\"findings\":[]}")
         }
         Architecture -> panic as "SUPER_SECRET_KEY_12345"

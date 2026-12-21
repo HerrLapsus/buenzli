@@ -1,0 +1,16 @@
+# Dogfood configuration for buenzli itself
+bar: strict
+facets: [security, performance, sloppiness, architecture, correctness, contracts, tests, holistic]
+ignore:
+  - "**/package-lock.json"
+  - "**/manifest.toml"
+  - "**/*.png"
+  - "**/*.ico"
+focus:
+  - backend/src/**
+  - apps/desktop/src/**
+  - apps/tui/src/**
+published:
+  - docs/01-architecture.md
+hints:
+  - Verify INV-01 through INV-06 (thin clients, pure core, ToS compliance, 3-OS portability)
